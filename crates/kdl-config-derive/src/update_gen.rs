@@ -36,6 +36,22 @@ pub fn generate_update_impl(
             update_fields_non_bool.push(tokens);
         }
     }
+    let mut optional_positionals: Vec<_> = fields
+        .iter()
+        .filter(|field| {
+            !field.is_skipped && field.is_optional && field.placement.positional.is_some()
+        })
+        .collect();
+    optional_positionals.sort_by_key(|field| std::cmp::Reverse(field.placement.positional));
+    let remove_absent_positionals = optional_positionals.into_iter().map(|field| {
+        let index = field.placement.positional.expect("filtered positional");
+        let reference = accessor(field).reference;
+        quote! {
+            if (#reference).is_none() {
+                ::kdl_config::remove_positional_entry(node, #index);
+            }
+        }
+    });
 
     let prelude = prelude.unwrap_or_else(|| quote! {});
 
@@ -48,6 +64,7 @@ pub fn generate_update_impl(
                 let struct_overrides = #struct_overrides;
                 let struct_config = ::kdl_config::resolve_struct(ctx.config, struct_overrides);
                 #prelude
+                #(#remove_absent_positionals)*
                 #(#update_fields_non_bool)*
                 #(#update_fields_bool)*
                 let _ = #struct_name_str;
@@ -289,8 +306,6 @@ fn generate_update_attr(field: &FieldInfo, access: &FieldAccessor) -> TokenStrea
                     if let Some(value) = #reference {
                         let v = ::kdl_config::value_to_kdl(&#val_expr);
                         ::kdl_config::update_or_insert_positional(node, #positional, v);
-                    } else {
-                        ::kdl_config::remove_positional_entry(node, #positional);
                     }
                 };
             }
@@ -312,7 +327,9 @@ fn generate_update_attr(field: &FieldInfo, access: &FieldAccessor) -> TokenStrea
                     ::kdl_config::remove_attr_entries(node, #kdl_key);
                     for value in values {
                         let v = ::kdl_config::value_to_kdl(&#val_expr);
-                        ::kdl_config::update_or_insert_attr(node, #kdl_key, v);
+                        let mut entry = ::kdl_config::KdlEntry::new(v);
+                        entry.set_name(Some(#kdl_key.to_string()));
+                        node.entries_mut().push(entry);
                     }
                 } else {
                     ::kdl_config::remove_attr_entries(node, #kdl_key);
@@ -323,7 +340,9 @@ fn generate_update_attr(field: &FieldInfo, access: &FieldAccessor) -> TokenStrea
                 ::kdl_config::remove_attr_entries(node, #kdl_key);
                 for value in #reference {
                     let v = ::kdl_config::value_to_kdl(&#val_expr);
-                    ::kdl_config::update_or_insert_attr(node, #kdl_key, v);
+                    let mut entry = ::kdl_config::KdlEntry::new(v);
+                    entry.set_name(Some(#kdl_key.to_string()));
+                    node.entries_mut().push(entry);
                 }
             }
         }
@@ -458,7 +477,7 @@ fn generate_update_value(field: &FieldInfo, access: &FieldAccessor) -> TokenStre
                         }
                     }
                     if target_child.is_none() {
-                        let new_child = ::kdl_config::new_kdl_node(#kdl_key);
+                        let new_child = ::kdl_config::new_kdl_node_with_config(#kdl_key, ctx.config);
                         let children = node.ensure_children();
                         children.nodes_mut().push(new_child);
                         let last = children.nodes().len() - 1;
@@ -490,7 +509,7 @@ fn generate_update_value(field: &FieldInfo, access: &FieldAccessor) -> TokenStre
                     }
                 }
                 if target_child.is_none() {
-                    let new_child = ::kdl_config::new_kdl_node(#kdl_key);
+                    let new_child = ::kdl_config::new_kdl_node_with_config(#kdl_key, ctx.config);
                     let children = node.ensure_children();
                     children.nodes_mut().push(new_child);
                     let last = children.nodes().len() - 1;
@@ -520,7 +539,7 @@ fn generate_update_value(field: &FieldInfo, access: &FieldAccessor) -> TokenStre
                     }
                 }
                 if target_child.is_none() {
-                    let new_child = ::kdl_config::new_kdl_node(#kdl_key);
+                    let new_child = ::kdl_config::new_kdl_node_with_config(#kdl_key, ctx.config);
                     let children = node.ensure_children();
                     children.nodes_mut().push(new_child);
                     let last = children.nodes().len() - 1;
@@ -552,7 +571,7 @@ fn generate_update_value(field: &FieldInfo, access: &FieldAccessor) -> TokenStre
                 }
             }
             if target_child.is_none() {
-                let new_child = ::kdl_config::new_kdl_node(#kdl_key);
+                let new_child = ::kdl_config::new_kdl_node_with_config(#kdl_key, ctx.config);
                 let children = node.ensure_children();
                 children.nodes_mut().push(new_child);
                 let last = children.nodes().len() - 1;
@@ -589,10 +608,10 @@ fn generate_update_modifier(field: &FieldInfo, access: &FieldAccessor) -> TokenS
                 ::kdl_config::Modifier::Replace => format!("!{}", base),
                 ::kdl_config::Modifier::Flatten => format!("~{}", base),
             };
-            ::kdl_config::set_kdl_node_name(node, name);
+            ::kdl_config::set_kdl_node_name_with_config(node, name, ctx.config);
         } else {
             let base = node.base_name().to_string();
-            ::kdl_config::set_kdl_node_name(node, base);
+            ::kdl_config::set_kdl_node_name_with_config(node, base, ctx.config);
         }
     }
 }
@@ -1170,7 +1189,7 @@ fn generate_collection_key_set(selector: &SelectorAst, target: TokenStream) -> T
         }
         SelectorAst::Name => {
             quote! {
-                ::kdl_config::set_kdl_node_name(#target, key.to_string());
+                ::kdl_config::set_kdl_node_name_with_config(#target, key.to_string(), ctx.config);
             }
         }
         SelectorAst::Func(_) => {

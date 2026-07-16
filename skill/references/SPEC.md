@@ -343,14 +343,17 @@ Signature: `fn(&Self) -> Result<(), String>`. Runs after all field validations.
 
 | Directive | Syntax | Effect |
 |---|---|---|
-| `fragment` | `fragment "key" <type> { … }` | Register reusable template |
-| `with` | `with "key"` | Expand template into parent's children |
-| `from` | `from "key" <type> …` | Materialize new node from template |
+| declaration | `&name <type> … { … }` | Register a target-scoped fragment |
+| splat | `<type> identity *name … { … }` | Splice fragment header entries and children |
+| import | `@import "relative/path.kdl"` | Load shared sigil declarations from a file |
+| property tombstone | `@unset key …` | Remove inherited properties unless locally overridden |
+| positional override | `@arg index [value]` | Replace or remove an inherited final positional |
 
-Fragments expand **before** typed parsing when expansion is enabled. Override values by placing children after `with`.
-Only bare `fragment`, `with`, and `from` node names are directives. A quoted node name is literal (`"from" "upstream"`), and canonical derived rendering quotes reserved literal node names automatically.
+Fragments expand **before** root wrapping and typed parsing. Registry keys are `(target type, fragment name)`. Multiple splats apply left to right; later fragment property groups replace earlier groups, and local properties after all splats win while preserving repeats. Local identity positionals must appear before splats. Same-name children deep merge unless a merge modifier requests remove, replace, or append.
 
-`ParseConfig::expand_fragments = false` disables the preprocessor for that call. `#[kdl(fragments = false)]` disables it for typed entry points rooted at that derived type, including typed layered loading and round-trip parsing. With expansion disabled, all three reserved names are ordinary nodes. Untyped parse/load APIs require a config-aware function. There is no field-level `fragments` attribute because preprocessing precedes field routing.
+`FragmentSyntax::Sigil` is the default. Bare `fragment`, `with`, and `from` are ordinary domain nodes and render bare. `FragmentSyntax::LegacyKeywords` preserves the pre-0.3 keyword engine; `@import` is ordinary data in Legacy mode. Config-aware Legacy render helpers quote literal legacy-reserved node names. Quoted sigils and directives are always literal.
+
+`ParseConfig::expand_fragments = false` and root `#[kdl(fragments = false)]` are absolute bypasses: no directive inspection or import I/O occurs. Imports require file-aware APIs, reject absolute paths, and permit only imports/declarations in libraries. Normal filesystem resolution follows relative `..` and symlinks without sandboxing, so imports are for trusted local configuration.
 
 ---
 

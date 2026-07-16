@@ -1,7 +1,6 @@
 use crate::ParseConfig;
 use crate::context::LineIndex;
 use crate::error::KdlConfigError;
-use crate::fragments::expand_fragments;
 use crate::node_ext::KdlNodeExt;
 use crate::render::is_valid_identifier;
 use crate::types::{Node, Value};
@@ -13,11 +12,19 @@ pub fn parse_config(contents: &str) -> Result<Node, KdlConfigError> {
 
 /// Parse a KDL document into the untyped [`Node`] tree using `config`.
 ///
-/// Set [`ParseConfig::expand_fragments`] to `false` to preserve `fragment`,
-/// `with`, and `from` as ordinary nodes.
+/// Set [`ParseConfig::expand_fragments`] to `false` to bypass preprocessing.
+/// Sigil mode already preserves `fragment`, `with`, and `from` as ordinary nodes.
 pub fn parse_config_with_config(
     contents: &str,
     config: &ParseConfig,
+) -> Result<Node, KdlConfigError> {
+    parse_config_with_config_and_origin(contents, config, None)
+}
+
+pub(crate) fn parse_config_with_config_and_origin(
+    contents: &str,
+    config: &ParseConfig,
+    origin: Option<&std::path::Path>,
 ) -> Result<Node, KdlConfigError> {
     let mut document: KdlDocument = contents
         .parse()
@@ -26,9 +33,7 @@ pub fn parse_config_with_config(
     let mut root = Node::new();
     let index = LineIndex::new(contents);
 
-    if config.expand_fragments {
-        expand_fragments(&mut document, Some(&index))?;
-    }
+    crate::preprocess_document(&mut document, config, Some(&index), origin)?;
 
     for (idx, node) in document.nodes().iter().enumerate() {
         let child = parse_kdl_node(node, &index, None, idx)?;
@@ -44,8 +49,7 @@ pub fn parse_node(contents: &str) -> Result<Node, KdlConfigError> {
 
 /// Parse exactly one KDL node into the untyped [`Node`] form using `config`.
 ///
-/// Set [`ParseConfig::expand_fragments`] to `false` to preserve `fragment`,
-/// `with`, and `from` as ordinary nodes.
+/// Set [`ParseConfig::expand_fragments`] to `false` to bypass preprocessing.
 pub fn parse_node_with_config(
     contents: &str,
     config: &ParseConfig,
@@ -54,9 +58,7 @@ pub fn parse_node_with_config(
         .parse()
         .map_err(|e: kdl::KdlError| KdlConfigError::from_kdl_parse_error("KDL Node", e))?;
 
-    if config.expand_fragments {
-        expand_fragments(&mut document, Some(&LineIndex::new(contents)))?;
-    }
+    crate::preprocess_document(&mut document, config, Some(&LineIndex::new(contents)), None)?;
     let nodes = document.nodes();
     match nodes.len() {
         0 => Err(KdlConfigError::custom(

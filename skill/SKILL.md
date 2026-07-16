@@ -791,18 +791,21 @@ For all enum modes, keep one canonical rendered form and avoid teaching multiple
 
 ## Fragments
 
-Fragments are expanded before typed parsing. The typed layer does not “see” `fragment`, `with`, or `from`; it sees the expanded result.
+Fragments are a preprocessor expanded before typed parsing. Sigil syntax is the default:
 
 Use fragments for reusable typed templates, not as a replacement for clear type design.
 
 Use:
-- `fragment` for reusable typed config snippets
-- `with` to apply a fragment inside an existing parent node
-- `from` to materialize a new node from a fragment
+- `&name target ... { ... }` to declare a target-scoped fragment
+- `*name` in a node header to splice its positionals, properties, and children
+- top-level `@import "relative/path.kdl"` in file-backed inputs for shared declarations
+- `@unset key` and `@arg index [value]` inside a splat use for inherited header overrides
 
-Bare `fragment`, `with`, and `from` node names are directives while expansion is enabled. Quote the node name when it is an individual literal field, such as `"from" "upstream"`; canonical derived rendering quotes these reserved node names automatically.
+Multiple splats apply left to right; later fragment property groups win, then local properties win. Local identity positionals must precede all splats. Fragment declarations and imports are top-level only, and quoted directive-shaped names are literal data.
 
-For a dialect with no fragment feature, disable preprocessing globally with `ParseConfig { expand_fragments: false, .. }` or declare it on the root type with `#[kdl(fragments = false)]`. Typed string parsing, round-trip parsing, and typed layered loading honor the derive declaration. Untyped parse/load helpers require the explicit `ParseConfig` variants because no root type is available. Do not suggest a field-level `fragments` attribute: field ownership is not known until after preprocessing.
+Bare `fragment`, `with`, and `from` are ordinary domain names in the default Sigil mode. `FragmentSyntax::LegacyKeywords` explicitly selects the pre-0.3 keyword language; use config-aware rendering helpers for that mode so literal legacy-reserved names are quoted. `@import` belongs only to Sigil mode. File imports use normal filesystem resolution, including `..` and symlinks, so use them only with trusted local configuration.
+
+To disable preprocessing and import I/O completely, use `ParseConfig { expand_fragments: false, .. }` or `#[kdl(fragments = false)]` on the root type. There is no field-level form because field ownership is not known until after preprocessing.
 
 When explaining a typed config, distinguish:
 - what the user authors,

@@ -146,7 +146,7 @@ pub fn generate_kdl_choice_impl(
                 VariantKind::Newtype(_ty) => {
                     quote! {
                         Self::#ident(inner) => {
-                            ::kdl_config::set_kdl_node_name(node, #kdl_name.to_string());
+                            ::kdl_config::set_kdl_node_name_with_config(node, #kdl_name.to_string(), ctx.config);
                             inner.update(node, ctx)?;
                         }
                     }
@@ -154,7 +154,7 @@ pub fn generate_kdl_choice_impl(
                 VariantKind::Unit => {
                     quote! {
                         Self::#ident => {
-                            ::kdl_config::set_kdl_node_name(node, #kdl_name.to_string());
+                            ::kdl_config::set_kdl_node_name_with_config(node, #kdl_name.to_string(), ctx.config);
                             node.entries_mut().clear();
                             if let Some(children) = node.children_mut() {
                                 children.nodes_mut().clear();

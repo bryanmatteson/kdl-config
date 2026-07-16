@@ -290,7 +290,7 @@ struct MachinaDocument {
 }
 ```
 
-Use this when the whole KDL dialect treats `fragment`, `with`, and `from` as ordinary node names. The equivalent call-site policy is `ParseConfig { expand_fragments: false, ..ParseConfig::default() }`. Untyped helpers must use their config-aware forms. There is no field-level form because preprocessing runs before derive field routing; quote an individual literal reserved name when expansion otherwise remains enabled.
+Use this when the whole KDL dialect must bypass preprocessing and import I/O. In default Sigil mode, bare `fragment`, `with`, and `from` are already ordinary domain names; disabling is needed only when all sigil directives must also be inert. The equivalent call-site policy is `ParseConfig { expand_fragments: false, ..ParseConfig::default() }`. There is no field-level form because preprocessing runs before derive field routing.
 
 ### `selector = ...`
 
@@ -871,20 +871,23 @@ Always document and render one canonical form, even if the parser can accept mor
 
 ## Fragments
 
-Fragments are expanded before typed parsing. That means the typed derive layer does **not** directly parse `fragment`, `with`, or `from`. It sees the expanded result.
+Fragments are expanded before root wrapping and typed parsing. The default language uses sigils, leaving domain vocabulary such as `from` untouched.
 
 Use fragments for reusable typed config templates.
 
 Think of them as authoring-time macros for KDL, not as runtime Rust fields.
 
 Use:
-- `fragment` to define reusable config blocks,
-- `with` to apply one inside an existing node,
-- `from` to materialize a new node from one.
+- `&name target ... { ... }` to declare a target-scoped fragment,
+- `*name` in a node header to splice it,
+- top-level `@import "relative/path.kdl"` to share declarations across files,
+- `@unset` and `@arg` to override inherited header material.
 
-These three names are directives only when authored as bare node names while fragment expansion is enabled. Quote a literal field node such as `"from" "upstream"`; canonical derived rendering applies that quote automatically so the field survives fragment expansion.
+Put local identity positionals before splats and local properties after them. Multiple splats apply left to right. Later fragment property groups replace earlier groups; local repeated properties remain repeated. Same-name children deep merge using normal child merge modifiers.
 
-If fragments are outside the language contract, use `ParseConfig::expand_fragments = false` or `#[kdl(fragments = false)]` on the root type. Then the preprocessor is not called and bare `fragment`, `with`, and `from` nodes reach the derive decoder unchanged. Typed layered loading and round-trip parsing honor the same policy.
+Select `FragmentSyntax::LegacyKeywords` only for the pre-0.3 `fragment` / `with` / `from` language. `@import` belongs to Sigil mode and is ordinary data in Legacy mode. Use config-aware render helpers in Legacy mode so literal reserved names are quoted safely. Set `expand_fragments = false` or `#[kdl(fragments = false)]` when preprocessing and import I/O must be completely disabled.
+
+Imports require a source path and work only through file-aware parsing/loading. They reject absolute paths but use ordinary filesystem resolution for relative `..` and symlinks, without sandboxing or a custom resolver. Treat imported configuration as trusted local input.
 
 When explaining a config system, distinguish clearly between:
 1. authored fragment syntax,

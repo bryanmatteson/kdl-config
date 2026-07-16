@@ -1,5 +1,24 @@
-use kdl_config::parse_config;
-use kdl_config::{KdlNode, Value, parse_str_roundtrip};
+use kdl_config::{
+    FragmentSyntax, KdlConfigError, KdlNode, KdlUpdate, Node, ParseConfig, Value,
+    parse_config_with_config, parse_str_roundtrip_with_config,
+};
+
+fn legacy_config() -> ParseConfig {
+    ParseConfig {
+        fragment_syntax: FragmentSyntax::LegacyKeywords,
+        ..ParseConfig::default()
+    }
+}
+
+fn parse_config(contents: &str) -> Result<Node, KdlConfigError> {
+    parse_config_with_config(contents, &legacy_config())
+}
+
+fn parse_str_roundtrip<T: kdl_config::KdlDecode + KdlUpdate>(
+    contents: &str,
+) -> Result<kdl_config::RoundTripAst<T>, KdlConfigError> {
+    parse_str_roundtrip_with_config(contents, &legacy_config())
+}
 
 #[test]
 fn expands_typed_fragments() {

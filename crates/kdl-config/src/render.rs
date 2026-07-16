@@ -54,9 +54,15 @@ pub fn render_key(key: &str) -> String {
     }
 }
 
-/// Render a node name, quoting fragment directive names so they remain literal nodes.
+/// Render a node name using the default sigil fragment language.
 pub fn render_node_name(name: &str) -> String {
-    if crate::fragments::is_fragment_directive_name(name) {
+    render_key(name)
+}
+
+/// Render a node name using the selected fragment language.
+pub fn render_node_name_with_config(name: &str, config: &crate::ParseConfig) -> String {
+    if legacy_fragment_keywords_active(config) && crate::fragments::is_fragment_directive_name(name)
+    {
         escape_string(name)
     } else {
         render_key(name)
@@ -71,11 +77,29 @@ pub fn render_node_name_with_repr(name: &str, repr: Option<&str>) -> String {
     }
 }
 
+pub fn render_node_name_with_repr_and_config(
+    name: &str,
+    repr: Option<&str>,
+    config: &crate::ParseConfig,
+) -> String {
+    if let Some(repr) = repr {
+        repr.to_string()
+    } else {
+        render_node_name_with_config(name, config)
+    }
+}
+
 /// Construct an AST node whose reserved fragment-directive name is explicitly literal.
 pub fn new_kdl_node(name: impl Into<String>) -> KdlNode {
+    KdlNode::new(KdlIdentifier::from(name.into()))
+}
+
+pub fn new_kdl_node_with_config(name: impl Into<String>, config: &crate::ParseConfig) -> KdlNode {
     let name = name.into();
     let mut ident = KdlIdentifier::from(name.clone());
-    if crate::fragments::is_fragment_directive_name(&name) {
+    if legacy_fragment_keywords_active(config)
+        && crate::fragments::is_fragment_directive_name(&name)
+    {
         ident.set_repr(escape_string(&name));
     }
     KdlNode::new(ident)
@@ -83,9 +107,19 @@ pub fn new_kdl_node(name: impl Into<String>) -> KdlNode {
 
 /// Set an AST node name while preserving the literal/directive distinction.
 pub fn set_kdl_node_name(node: &mut KdlNode, name: impl Into<String>) {
+    node.set_name(KdlIdentifier::from(name.into()));
+}
+
+pub fn set_kdl_node_name_with_config(
+    node: &mut KdlNode,
+    name: impl Into<String>,
+    config: &crate::ParseConfig,
+) {
     let name = name.into();
     let mut ident = KdlIdentifier::from(name.clone());
-    if crate::fragments::is_fragment_directive_name(&name) {
+    if legacy_fragment_keywords_active(config)
+        && crate::fragments::is_fragment_directive_name(&name)
+    {
         ident.set_repr(escape_string(&name));
     }
     node.set_name(ident);
@@ -429,8 +463,25 @@ pub fn value_node(name: &str, values: &[Value]) -> Node {
 }
 
 pub fn render_node(node: &Node) -> String {
+    render_node_with_config(node, &crate::ParseConfig::default())
+}
+
+pub fn render_node_with_config(node: &Node, config: &crate::ParseConfig) -> String {
     let mut renderer = NodeRenderer::new(node.name.clone(), node.modifier);
-    renderer.with_name_repr(node.name_repr().map(|repr| repr.to_string()));
+    let legacy_reserved = legacy_fragment_keywords_active(config)
+        && crate::fragments::is_fragment_directive_name(&node.name);
+    let name_repr = if legacy_reserved {
+        node.name_repr()
+            .filter(|repr| {
+                let repr = repr.trim();
+                repr.starts_with('"') || repr.starts_with('#') || repr.starts_with('r')
+            })
+            .map(str::to_string)
+            .or_else(|| Some(escape_string(&node.name)))
+    } else {
+        node.name_repr().map(str::to_string)
+    };
+    renderer.with_name_repr(name_repr);
 
     let mut pos = 0usize;
     for (idx, value) in node.args().iter().enumerate() {
@@ -456,10 +507,14 @@ pub fn render_node(node: &Node) -> String {
     }
 
     for child in node.children() {
-        renderer.child(render_node(child));
+        renderer.child(render_node_with_config(child, config));
     }
 
     renderer.render()
+}
+
+fn legacy_fragment_keywords_active(config: &crate::ParseConfig) -> bool {
+    config.expand_fragments && config.fragment_syntax == crate::FragmentSyntax::LegacyKeywords
 }
 
 pub fn render_flatten<T: crate::KdlRender>(value: &T, name: &str) -> Node {

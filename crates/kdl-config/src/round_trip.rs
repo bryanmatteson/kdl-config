@@ -1,6 +1,6 @@
 use crate::{
-    DecodeContext, KdlConfigError, KdlDecode, KdlDocument, KdlUpdate, ParseConfig, RootMode,
-    Source, UpdateContext,
+    DecodeContext, FragmentSyntax, KdlConfigError, KdlDecode, KdlDocument, KdlNode, KdlUpdate,
+    ParseConfig, RootMode, Source, UpdateContext,
 };
 
 /// How the top-level document was wrapped (if at all) when the AST was
@@ -30,6 +30,8 @@ pub struct RoundTripAst<T> {
     dirty: bool,
     config: ParseConfig,
     wrap: RootWrap,
+    expanded_baseline: Option<KdlDocument>,
+    sigil_snapshot: Option<crate::sigil_fragments::SigilSnapshot>,
 }
 
 impl<T> RoundTripAst<T> {
@@ -74,6 +76,33 @@ impl<T: KdlUpdate> RoundTripAst<T> {
             return Ok(self.original.clone());
         }
 
+        if self.config.fragment_syntax == FragmentSyntax::Sigil {
+            let baseline = self.expanded_baseline.as_ref().ok_or_else(|| {
+                KdlConfigError::custom("KDL Document", "missing sigil round-trip baseline")
+            })?;
+            let snapshot = self.sigil_snapshot.as_ref().ok_or_else(|| {
+                KdlConfigError::custom("KDL Document", "missing sigil fragment registry snapshot")
+            })?;
+            let mut updated = baseline.clone();
+            let ctx = UpdateContext::new(&self.config);
+            let node = updated.nodes_mut().first_mut().ok_or_else(|| {
+                KdlConfigError::custom("KDL Document", "failed to locate round-trip root")
+            })?;
+            self.value.update(node, &ctx)?;
+            let mut result = self.doc.clone();
+            crate::sigil_fragments::apply_sigil_roundtrip_updates(
+                &mut result,
+                baseline,
+                &updated,
+                snapshot,
+            )?;
+            self.doc = result.clone();
+            return match &self.wrap {
+                RootWrap::Single => Ok(result.to_string()),
+                RootWrap::Wrapped { .. } => Ok(render_wrapped_body(&result, self.root_index)),
+            };
+        }
+
         let source = Source::new(self.original.clone());
         let mut expanded = self.doc.clone();
         let (_expansion, map) =
@@ -113,76 +142,135 @@ pub fn parse_str_roundtrip_with_config<T: KdlDecode + KdlUpdate>(
     contents: &str,
     config: &ParseConfig,
 ) -> Result<RoundTripAst<T>, KdlConfigError> {
+    parse_roundtrip_with_config_and_origin(contents, config, None)
+}
+
+fn parse_roundtrip_with_config_and_origin<T: KdlDecode + KdlUpdate>(
+    contents: &str,
+    config: &ParseConfig,
+    origin: Option<&std::path::Path>,
+) -> Result<RoundTripAst<T>, KdlConfigError> {
     let mut effective_config = config.clone();
     effective_config.expand_fragments &= T::EXPAND_FRAGMENTS;
     let config = &effective_config;
-
-    // `RootMode::Document` always wraps the document body before parsing.
-    // Round-trip uses `RootWrap::Wrapped` so render emits the body back as
-    // a flat document (matching the on-disk shape).
-    let (effective_contents, wrap) = match &config.root_mode {
-        RootMode::Document { name } => {
-            let wrapped = format!("{name} {{\n{contents}\n}}\n");
-            let mut strict = config.clone();
-            strict.root_mode = RootMode::Strict;
-            return parse_str_roundtrip_with_config_inner::<T>(
-                &wrapped,
-                &strict,
-                contents.to_string(),
-                RootWrap::Wrapped { name: name.clone() },
-            );
-        }
-        _ => (contents.to_string(), RootWrap::Single),
-    };
-    parse_str_roundtrip_with_config_inner::<T>(
-        &effective_contents,
-        config,
-        contents.to_string(),
-        wrap,
-    )
-}
-
-fn parse_str_roundtrip_with_config_inner<T: KdlDecode + KdlUpdate>(
-    parser_input: &str,
-    config: &ParseConfig,
-    original: String,
-    wrap: RootWrap,
-) -> Result<RoundTripAst<T>, KdlConfigError> {
-    let doc: KdlDocument = parser_input
+    let raw_doc: KdlDocument = contents
         .parse()
         .map_err(|e: kdl::KdlError| KdlConfigError::from_kdl_parse_error("KDL Document", e))?;
-    let source = Source::new(parser_input.to_string());
-    let mut expanded = doc.clone();
+    let source = Source::new(contents.to_string());
+    let mut expanded = raw_doc.clone();
+    let mut sigil_snapshot = None;
     if config.expand_fragments {
-        crate::fragments::expand_fragments(&mut expanded, Some(&source))?;
-    }
-    let ctx = DecodeContext::new(config, Some(&source));
-    let nodes = expanded.nodes();
-    if nodes.is_empty() {
-        return Err(KdlConfigError::custom(
-            "KDL Document",
-            "expected a single top-level node, found none",
-        ));
-    }
-    if nodes.len() != 1 {
-        return Err(KdlConfigError::custom(
-            "KDL Document",
-            format!("expected a single top-level node, found {}", nodes.len()),
-        ));
+        match config.fragment_syntax {
+            FragmentSyntax::Sigil => {
+                let (_, snapshot) = crate::sigil_fragments::expand_sigil_fragments_with_snapshot(
+                    &mut expanded,
+                    Some(&source),
+                    origin,
+                )?;
+                sigil_snapshot = Some(snapshot);
+            }
+            FragmentSyntax::LegacyKeywords => {
+                crate::fragments::expand_fragments(&mut expanded, Some(&source))?;
+            }
+        }
     }
 
-    let root_index = find_root_index(&doc, config.expand_fragments)?;
-    let node = &nodes[0];
-    let value = T::decode(node, &ctx.with_root_node(node, 0))?;
+    let (doc, expanded, wrap, root_index) = match &config.root_mode {
+        RootMode::Document { name } => (
+            wrap_document(raw_doc, name),
+            wrap_document(expanded, name),
+            RootWrap::Wrapped { name: name.clone() },
+            0,
+        ),
+        _ => {
+            let root_index = find_root_index(&raw_doc, config)?;
+            (raw_doc, expanded, RootWrap::Single, root_index)
+        }
+    };
+
+    let ctx = DecodeContext::new(config, Some(&source));
+    let nodes = expanded.nodes();
+    let decoded = match nodes.len() {
+        0 => Err(KdlConfigError::custom(
+            "KDL Document",
+            "expected a single top-level node, found none",
+        )),
+        1 => T::decode(&nodes[0], &ctx.with_root_node(&nodes[0], 0)),
+        count => Err(KdlConfigError::custom(
+            "KDL Document",
+            format!("expected a single top-level node, found {count}"),
+        )),
+    };
+
+    let value = match decoded {
+        Ok(value) => value,
+        Err(err)
+            if matches!(config.root_mode, RootMode::WrapExpectedNode { .. })
+                && (matches!(&err.kind, crate::ErrorKind::NodeNameMismatch { .. })
+                    || matches!(&err.kind, crate::ErrorKind::Custom(message) if message.starts_with("expected a single top-level node"))) =>
+        {
+            let RootMode::WrapExpectedNode { name } = &config.root_mode else {
+                unreachable!()
+            };
+            let wrapped_doc = wrap_document(doc, name);
+            let wrapped_expanded = wrap_document(expanded, name);
+            let node = &wrapped_expanded.nodes()[0];
+            let value = T::decode(node, &ctx.with_root_node(node, 0))?;
+            return Ok(RoundTripAst {
+                value,
+                doc: wrapped_doc,
+                root_index: 0,
+                original: contents.to_string(),
+                dirty: false,
+                config: config.clone(),
+                wrap: RootWrap::Wrapped { name: name.clone() },
+                expanded_baseline: config.expand_fragments.then_some(wrapped_expanded),
+                sigil_snapshot,
+            });
+        }
+        Err(err) => return Err(err),
+    };
     Ok(RoundTripAst {
         value,
         doc,
         root_index,
-        original,
+        original: contents.to_string(),
         dirty: false,
         config: config.clone(),
         wrap,
+        expanded_baseline: config.expand_fragments.then_some(expanded),
+        sigil_snapshot,
     })
+}
+
+fn wrap_document(doc: KdlDocument, name: &str) -> KdlDocument {
+    let mut node = KdlNode::new(name);
+    node.set_children(doc);
+    let mut wrapped = KdlDocument::new();
+    wrapped.nodes_mut().push(node);
+    wrapped
+}
+
+/// Parse a typed KDL file into a round-trip AST using default configuration.
+pub fn parse_file_roundtrip<T: KdlDecode + KdlUpdate>(
+    path: impl AsRef<std::path::Path>,
+) -> Result<RoundTripAst<T>, KdlConfigError> {
+    parse_file_roundtrip_with_config(path, &ParseConfig::default())
+}
+
+/// Parse a typed KDL file into a round-trip AST, snapshotting imported fragments.
+pub fn parse_file_roundtrip_with_config<T: KdlDecode + KdlUpdate>(
+    path: impl AsRef<std::path::Path>,
+    config: &ParseConfig,
+) -> Result<RoundTripAst<T>, KdlConfigError> {
+    let path = path.as_ref();
+    let contents = std::fs::read_to_string(path).map_err(|err| {
+        KdlConfigError::custom(
+            "KDL file",
+            format!("failed to read {}: {err}", path.display()),
+        )
+    })?;
+    parse_roundtrip_with_config_and_origin(&contents, config, Some(path))
 }
 
 /// Render only the children of the wrapper node at `root_index`, dedented one
@@ -215,11 +303,20 @@ fn render_wrapped_body(doc: &KdlDocument, root_index: usize) -> String {
     }
 }
 
-fn find_root_index(doc: &KdlDocument, expand_fragments: bool) -> Result<usize, KdlConfigError> {
+fn find_root_index(doc: &KdlDocument, config: &ParseConfig) -> Result<usize, KdlConfigError> {
     let mut root_index = None;
     for (idx, node) in doc.nodes().iter().enumerate() {
-        if expand_fragments && crate::fragments::is_definition_node(node) {
-            continue;
+        if config.expand_fragments {
+            let is_directive = match config.fragment_syntax {
+                FragmentSyntax::Sigil => {
+                    crate::sigil_fragments::is_sigil_definition(node)
+                        || crate::sigil_fragments::is_import_node(node)
+                }
+                FragmentSyntax::LegacyKeywords => crate::fragments::is_definition_node(node),
+            };
+            if is_directive {
+                continue;
+            }
         }
         if root_index.is_some() {
             return Err(KdlConfigError::custom(

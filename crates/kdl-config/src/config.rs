@@ -56,6 +56,16 @@ impl Default for RootMode {
     }
 }
 
+/// Fragment preprocessor language accepted by parse entry points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FragmentSyntax {
+    /// `&name target ...` declarations and in-header `*name` splats.
+    #[default]
+    Sigil,
+    /// The pre-0.3 `fragment` / `with` / `from` language.
+    LegacyKeywords,
+}
+
 #[derive(Debug, Clone)]
 pub struct ParseConfig {
     pub default_placement: DefaultPlacement,
@@ -63,11 +73,10 @@ pub struct ParseConfig {
     pub default_flag_style: FlagStyle,
     pub default_conflict: ConflictPolicy,
     pub deny_unknown: bool,
-    /// Expand `fragment`, `with`, and `from` directives before decoding.
-    ///
-    /// Disable this for KDL dialects that use those names as ordinary nodes.
-    /// Fragment expansion remains enabled by default for compatibility.
+    /// Run the configured fragment preprocessor before decoding.
     pub expand_fragments: bool,
+    /// Select the fragment language used when [`Self::expand_fragments`] is enabled.
+    pub fragment_syntax: FragmentSyntax,
     pub root_mode: RootMode,
 }
 
@@ -80,6 +89,7 @@ impl Default for ParseConfig {
             default_conflict: ConflictPolicy::Error,
             deny_unknown: false,
             expand_fragments: true,
+            fragment_syntax: FragmentSyntax::Sigil,
             root_mode: RootMode::Strict,
         }
     }

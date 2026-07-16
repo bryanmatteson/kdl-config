@@ -21,6 +21,7 @@ pub mod resolve;
 pub mod round_trip;
 pub mod schema;
 pub mod selector;
+mod sigil_fragments;
 pub mod types;
 pub mod validation;
 pub use kdl;
@@ -34,7 +35,7 @@ pub use validation::{
 
 pub use config::{
     BoolMode, ConflictPolicy, DefaultPlacement, EffectiveConfig, FieldOverrides, FlagStyle,
-    ParseConfig, RootMode, StructOverrides, resolve_field, resolve_struct,
+    FragmentSyntax, ParseConfig, RootMode, StructOverrides, resolve_field, resolve_struct,
 };
 pub use context::{DecodeContext, Source, UpdateContext};
 pub use convert::{
@@ -43,7 +44,7 @@ pub use convert::{
 };
 pub use error::{ErrorKind, KdlConfigError, NodeLocation, Placement};
 pub use formatter::KdlFormatter;
-pub use fragments::{FragmentExpansion, expand_fragments};
+pub use fragments::FragmentExpansion;
 pub use kdl::{KdlDocument, KdlEntry, KdlNode, KdlValue};
 pub use node_ext::{
     KdlNodeExt, arg_entry_index, attr_entry_indices, remove_attr_entries, remove_entry_indices,
@@ -54,13 +55,18 @@ pub use node_path::NodePath;
 pub use parse::{parse_config, parse_config_with_config, parse_node, parse_node_with_config};
 pub use render::{
     NodeRenderer, escape_string, insert_arg, insert_attr, is_valid_identifier, new_kdl_node,
-    render_child_node, render_flatten, render_key, render_key_with_repr, render_node,
-    render_node_name, render_node_name_with_repr, render_value, render_value_node,
-    render_value_node_scalar, render_value_with_repr, replace_node_name, set_kdl_node_name,
-    value_node, value_to_kdl, value_to_kdl_values, write_indent,
+    new_kdl_node_with_config, render_child_node, render_flatten, render_key, render_key_with_repr,
+    render_node, render_node_name, render_node_name_with_config, render_node_name_with_repr,
+    render_node_name_with_repr_and_config, render_node_with_config, render_value,
+    render_value_node, render_value_node_scalar, render_value_with_repr, replace_node_name,
+    set_kdl_node_name, set_kdl_node_name_with_config, value_node, value_to_kdl,
+    value_to_kdl_values, write_indent,
 };
 pub use resolve::{decode_at, decode_at_with_config, node_at};
-pub use round_trip::{RoundTripAst, parse_str_roundtrip, parse_str_roundtrip_with_config};
+pub use round_trip::{
+    RoundTripAst, parse_file_roundtrip, parse_file_roundtrip_with_config, parse_str_roundtrip,
+    parse_str_roundtrip_with_config,
+};
 pub use selector::{CollectMode, CollectionSpec, InjectOpt, SelectOpts, SelectSpec, SelectorAst};
 pub use types::{MergeModifierPolicy, Modifier, Node, NodeLocation as NodeLocationLegacy, Value};
 
@@ -112,6 +118,12 @@ pub fn to_kdl<T: KdlRender + ?Sized>(value: &T, name: &str) -> String {
     rendered
 }
 
+/// Render a KDL value using the selected fragment language.
+pub fn to_kdl_with_config<T: KdlRender>(value: &T, name: &str, config: &ParseConfig) -> String {
+    let node = value.render_node(name);
+    render_node_with_config(&node, config)
+}
+
 /// Render a KDL value into a flat document, i.e. as the children of the
 /// implicit wrapper node `name` rather than as a `name { ... }` block.
 ///
@@ -123,6 +135,16 @@ pub fn to_kdl<T: KdlRender + ?Sized>(value: &T, name: &str) -> String {
 /// returns an empty string.
 pub fn to_kdl_document<T: KdlRender + ?Sized>(value: &T, name: &str) -> String {
     let wrapped = to_kdl(value, name);
+    strip_root_wrapper(&wrapped, name)
+}
+
+/// Render a flat KDL document using the selected fragment language.
+pub fn to_kdl_document_with_config<T: KdlRender>(
+    value: &T,
+    name: &str,
+    config: &ParseConfig,
+) -> String {
+    let wrapped = to_kdl_with_config(value, name, config);
     strip_root_wrapper(&wrapped, name)
 }
 
@@ -174,24 +196,23 @@ fn parse_str_with_effective_config<T: KdlDecode>(
     contents: &str,
     config: &ParseConfig,
 ) -> Result<T, KdlConfigError> {
-    // `RootMode::Document` always wraps the document body before parsing.
-    // The wrapper name is internal-only and is stripped back out on render
-    // by callers that want flat output.
-    if let RootMode::Document { name } = &config.root_mode {
-        let wrapped = format!("{name} {{\n{contents}\n}}\n");
-        let mut strict = config.clone();
-        strict.root_mode = RootMode::Strict;
-        return parse_str_with_effective_config(&wrapped, &strict);
-    }
-
     let mut doc: KdlDocument = contents
         .parse()
         .map_err(|e: kdl::KdlError| KdlConfigError::from_kdl_parse_error("KDL Document", e))?;
     let source = Source::new(contents.to_string());
-    if config.expand_fragments {
-        crate::fragments::expand_fragments(&mut doc, Some(&source))?;
+    preprocess_document(&mut doc, config, Some(&source), None)?;
+    decode_preprocessed_document::<T>(doc, config, &source)
+}
+
+fn decode_preprocessed_document<T: KdlDecode>(
+    mut doc: KdlDocument,
+    config: &ParseConfig,
+    source: &Source,
+) -> Result<T, KdlConfigError> {
+    if let RootMode::Document { name } = &config.root_mode {
+        doc = wrap_document(doc, name);
     }
-    let ctx = DecodeContext::new(config, Some(&source));
+    let ctx = DecodeContext::new(config, Some(source));
     let nodes = doc.nodes();
     let decoded = match nodes.len() {
         0 => Err(KdlConfigError::custom(
@@ -215,15 +236,87 @@ fn parse_str_with_effective_config<T: KdlDecode>(
             ) || matches!(&err.kind, ErrorKind::NodeNameMismatch { .. });
 
             if should_wrap && let RootMode::WrapExpectedNode { name } = &config.root_mode {
-                let wrapped = format!("{name} {{\n{contents}\n}}\n");
+                let wrapped = wrap_document(doc, name);
                 let mut strict = config.clone();
                 strict.root_mode = RootMode::Strict;
-                parse_str_with_effective_config(&wrapped, &strict)
+                decode_preprocessed_document::<T>(wrapped, &strict, source)
             } else {
                 Err(err)
             }
         }
     }
+}
+
+fn wrap_document(doc: KdlDocument, name: &str) -> KdlDocument {
+    let mut wrapper = KdlNode::new(name);
+    wrapper.set_children(doc);
+    let mut wrapped = KdlDocument::new();
+    wrapped.nodes_mut().push(wrapper);
+    wrapped
+}
+
+pub(crate) fn preprocess_document(
+    doc: &mut KdlDocument,
+    config: &ParseConfig,
+    location: Option<&dyn crate::fragments::LocationProvider>,
+    origin: Option<&std::path::Path>,
+) -> Result<FragmentExpansion, KdlConfigError> {
+    if !config.expand_fragments {
+        return Ok(FragmentExpansion::default());
+    }
+    match config.fragment_syntax {
+        FragmentSyntax::Sigil => {
+            crate::sigil_fragments::expand_sigil_fragments(doc, location, origin)
+        }
+        FragmentSyntax::LegacyKeywords => crate::fragments::expand_fragments(doc, location),
+    }
+}
+
+/// Expand fragments in a parsed KDL document using the default sigil syntax.
+///
+/// Because this direct-AST entry point has no source path, an `@import`
+/// directive produces an import-needs-source error.
+pub fn expand_fragments(
+    doc: &mut KdlDocument,
+    location: Option<&dyn crate::fragments::LocationProvider>,
+) -> Result<FragmentExpansion, KdlConfigError> {
+    expand_fragments_with_config(doc, location, &ParseConfig::default())
+}
+
+/// Expand fragments in a parsed KDL document using `config`.
+pub fn expand_fragments_with_config(
+    doc: &mut KdlDocument,
+    location: Option<&dyn crate::fragments::LocationProvider>,
+    config: &ParseConfig,
+) -> Result<FragmentExpansion, KdlConfigError> {
+    preprocess_document(doc, config, location, None)
+}
+
+/// Parse a typed KDL file using [`ParseConfig::default`].
+pub fn parse_file<T: KdlDecode>(path: impl AsRef<std::path::Path>) -> Result<T, KdlConfigError> {
+    parse_file_with_config(path, &ParseConfig::default())
+}
+
+/// Parse a typed KDL file, resolving `@import` relative to that file.
+pub fn parse_file_with_config<T: KdlDecode>(
+    path: impl AsRef<std::path::Path>,
+    config: &ParseConfig,
+) -> Result<T, KdlConfigError> {
+    let path = path.as_ref();
+    let contents = std::fs::read_to_string(path).map_err(|err| {
+        KdlConfigError::custom(
+            "KDL file",
+            format!("failed to read {}: {err}", path.display()),
+        )
+    })?;
+    let mut effective_config = config.clone();
+    effective_config.expand_fragments &= T::EXPAND_FRAGMENTS;
+    let mut doc: KdlDocument = contents
+        .parse()
+        .map_err(|e: kdl::KdlError| KdlConfigError::from_kdl_parse_error("KDL Document", e))?;
+    let source = Source::new(contents.clone());
+    preprocess_document(&mut doc, &effective_config, Some(&source), Some(path))?;
+    decode_preprocessed_document::<T>(doc, &effective_config, &source)
 }
 
 // Re-export derive macros so users only need to depend on `kdl-config`

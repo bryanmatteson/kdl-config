@@ -752,7 +752,7 @@ fn generate_discriminator_set(select: &SelectSpec, value_expr: &TokenStream) -> 
                     ::kdl_config::KdlValue::String(s) => s,
                     other => other.to_string(),
                 };
-                ::kdl_config::set_kdl_node_name(node, name);
+                ::kdl_config::set_kdl_node_name_with_config(node, name, ctx.config);
             }
         }
         SelectorAst::Func(_) => {
@@ -803,7 +803,7 @@ fn generate_discriminator_set(select: &SelectSpec, value_expr: &TokenStream) -> 
                                     ::kdl_config::KdlValue::String(s) => s,
                                     other => other.to_string(),
                                 };
-                                ::kdl_config::set_kdl_node_name(node, name);
+                                ::kdl_config::set_kdl_node_name_with_config(node, name, ctx.config);
                                 set = true;
                             }
                         });

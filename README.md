@@ -45,7 +45,8 @@ fn main() {
 - `RootMode::Strict` (default): input must contain exactly one top-level node.
 - `RootMode::WrapExpectedNode { name }`: if parsing fails due to multiple top-level nodes or root name mismatch, input is retried as `name { ... }`.
 - `RootMode::Document { name }`: always treat the document body as the children of an implicit `name { ... }` wrapper.
-- `expand_fragments` (default `true`): run the `fragment`/`with`/`from` preprocessor before typed decoding. Set it to `false` for dialects that use those names as ordinary nodes.
+- `expand_fragments` (default `true`): run fragment preprocessing before typed decoding. `false` is an absolute bypass: no directives are inspected and no imports are read.
+- `fragment_syntax` (default `FragmentSyntax::Sigil`): use `&name` declarations, `*name` header splats, and `@import`. Set `FragmentSyntax::LegacyKeywords` to accept the pre-0.3 `fragment`/`with`/`from` language.
 
 ```rust
 use kdl_config::{ParseConfig, RootMode, parse_str_with_config};
@@ -83,7 +84,7 @@ struct MachinaDocument {
 }
 ```
 
-The derive policy is honored by typed string parsing, round-trip parsing, and typed `KdlLoader` loads. Untyped helpers have no root type to inspect, so use `parse_config_with_config`, `parse_node_with_config`, or `loader::load_kdl_file_with_config` with `expand_fragments: false` there. A field-level fragment switch is not supported because preprocessing occurs before field routing; quote an individual literal reserved node name instead.
+The derive policy is honored by typed string parsing, round-trip parsing, and typed `KdlLoader` loads. Untyped helpers have no root type to inspect, so use `parse_config_with_config`, `parse_node_with_config`, or `loader::load_kdl_file_with_config` with `expand_fragments: false` there. A field-level fragment switch is not supported because preprocessing occurs before field routing; quote an individual sigil or directive to keep it literal.
 
 ## Crate Architecture
 
@@ -366,31 +367,49 @@ Canonical rendering keeps variant selection and hoisted simple attrs on the pare
 
 ## Fragments
 
-Fragments provide reusable, type-scoped templates that are expanded before parsing.
+Fragments are type-scoped KDL AST templates expanded before typed decoding. Sigil syntax is canonical and enabled by default:
 
 ```kdl
-fragment "code" source local {
-    chunking { max-size 1500; overlap 200 }
-    include "src/**"
+&linux artifact.binary provider="provider.artifact.local-cas" target="linux-amd64-gnu" {
+    lifecycle prevent-destroy=#true
 }
 
-source "app" {
-    with "code"
-    include "app/**"
+artifact.binary "machina-hostd" *linux {
+    from value="rust.binary.machina-hostd/binary"
 }
-
-from "code" source "docs"
 ```
 
-Rules:
-- `fragment "<key>" <type> ...` registers template defaults for `(type, key)`.
-- `with "<key>"` applies a template inside an existing parent node.
-- `from "<key>" <type> ...` materializes a new node from a template (top-level or sibling context).
-- Names are scoped by type, so the same key can be reused for different node types.
-- Bare `fragment`, `with`, and `from` node names are fragment directives. Quote one to use it as a literal field node, for example `"from" "upstream"`; derived rendering does this automatically.
-- Set `ParseConfig::expand_fragments` to `false`, or add `#[kdl(fragments = false)]` to the root derived type, when the entire dialect does not support fragments. In that mode bare `fragment`, `with`, and `from` nodes are passed directly to typed decoding as ordinary nodes.
+`&linux artifact.binary ...` registers the remaining header entries and children under `(artifact.binary, linux)`. An unquoted positional `*linux` true-splices those header entries at the marker and merges fragment children before local children. Multiple splats apply left to right; later fragments win fragment-property conflicts, and local properties after all splats win. A splat after a local property is rejected. Local duplicate properties are left intact for the typed conflict policy.
 
-When fragment expansion is enabled, fragments are fully expanded before `#[derive(Kdl)]` parsing runs – the application never sees directive nodes.
+Shared libraries use top-level relative imports:
+
+```kdl
+@import "fragments/artifacts.kdl"
+
+artifact.binary "machina-hostd" *linux
+```
+
+Imported files may contain only comments, `@import` directives, and `&name` declarations. Imports are transitive, canonical-path diamond imports are deduplicated, and missing imports, cycles, absolute paths, or duplicate `(type, name)` definitions are errors. Use the file-aware `parse_file`, `parse_file_with_config`, `parse_file_roundtrip`, `parse_file_roundtrip_with_config`, `load_kdl_file_with_config`, or file-backed `KdlLoader` APIs. String, direct-AST, text-layer, and node-layer inputs reject `@import` because they have no source origin.
+
+Imports use normal `std::fs` path resolution. Relative `..` traversal and symlinks are followed, with no sandbox or custom resolver; file-aware import APIs are therefore for trusted local configuration. Absolute import paths remain rejected.
+
+Local directives remove or replace inherited header entries after splatting:
+
+```kdl
+source app *defaults {
+    @unset "provider"
+    @arg 1 local
+    @arg 2
+}
+```
+
+`@arg` indices address the final expanded positional list before any `@arg` changes. A value replaces the indexed argument; omitting it removes the argument. Duplicate or out-of-range indices are errors.
+
+Quoted `"&name"`, `"*name"`, `"@import"`, `"@unset"`, and `"@arg"` are ordinary data. In sigil mode, bare `fragment`, `with`, and `from` are also ordinary domain vocabulary. Set `fragment_syntax: FragmentSyntax::LegacyKeywords` for the pre-0.3 keyword language. Set `expand_fragments: false`, or put `#[kdl(fragments = false)]` on the root derived type, to bypass all fragment inspection and import I/O.
+
+Default canonical and untyped rendering emits those domain names bare. When rendering for `LegacyKeywords`, use `to_kdl_with_config`, `to_kdl_document_with_config`, or `render_node_with_config`; these quote literal `fragment`, `with`, and `from` nodes so the legacy preprocessor cannot consume them.
+
+Fragment-aware round-trip parsing snapshots imported definitions at parse time. Clean renders reproduce the original source; dirty renders keep `@import`, `&`, and `*`, write imported changes as local properties, `@unset`, `@arg`, and child merge overrides, and never rewrite imported files.
 
 ## Schema Generation
 

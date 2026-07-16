@@ -4,9 +4,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::layer::{LayerMerge, merge_layers_with};
+use crate::parse::parse_config_with_config_and_origin;
 use crate::{
     KdlConfigError, KdlDecode, MergeModifierPolicy, Modifier, Node, ParseConfig,
-    parse_config_with_config, parse_str_with_config, render_node,
+    parse_config_with_config, parse_str_with_config, render_node_with_config,
 };
 
 /// Errors that can occur while loading config layers.
@@ -186,7 +187,11 @@ pub fn load_kdl_file(path: &Path) -> Result<Node, LoadError> {
 /// Load a single KDL file into a parsed Node using `config`.
 pub fn load_kdl_file_with_config(path: &Path, config: &ParseConfig) -> Result<Node, LoadError> {
     let contents = std::fs::read_to_string(path)?;
-    Ok(parse_config_with_config(&contents, config)?)
+    Ok(parse_config_with_config_and_origin(
+        &contents,
+        config,
+        Some(path),
+    )?)
 }
 
 /// Builder for loading layered configurations from multiple sources.
@@ -362,6 +367,15 @@ fn parse_layer_input(input: &LayerInput, config: &ParseConfig) -> Result<Node, L
         LayerInput::File(path) => load_kdl_file_with_config(path, config),
         LayerInput::Text { content, .. } => Ok(parse_config_with_config(content, config)?),
         LayerInput::Node(node) => {
+            if config.expand_fragments
+                && config.fragment_syntax == crate::FragmentSyntax::Sigil
+                && contains_import_node(node)
+            {
+                return Err(LoadError::Parse(KdlConfigError::custom(
+                    "fragment preprocessor",
+                    "@import requires a source file path; Node layer inputs have no source origin",
+                )));
+            }
             if node.name.is_empty() {
                 Ok(node.clone())
             } else {
@@ -371,6 +385,10 @@ fn parse_layer_input(input: &LayerInput, config: &ParseConfig) -> Result<Node, L
             }
         }
     }
+}
+
+fn contains_import_node(node: &Node) -> bool {
+    node.name == "@import" || node.children().iter().any(contains_import_node)
 }
 
 fn parse_merged_with_config<T: KdlDecode>(
@@ -384,7 +402,7 @@ fn parse_merged_with_config<T: KdlDecode>(
             "expected a single top-level node, found none",
         )),
         1 => {
-            let rendered = render_node(&children[0]);
+            let rendered = render_node_with_config(&children[0], config);
             parse_str_with_config(&rendered, config)
         }
         count => Err(KdlConfigError::custom(

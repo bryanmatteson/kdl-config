@@ -3,7 +3,7 @@
     resolver = "2"
 
 [workspace.package]
-    version     = "0.2.1"
+    version     = "0.3.0"
     edition     = "2024"
     authors     = ["Bryan"]
     license     = "MIT"
@@ -12,5 +12,5 @@
 
 [workspace.dependencies]
     kdl               = "6.5.0"
-    kdl-config-derive = { path = "crates/kdl-config-derive" }
+    kdl-config-derive = { version = "0.3.0", path = "crates/kdl-config-derive" }
     kdl-config        = { path = "crates/kdl-config" }

@@ -1,8 +1,8 @@
 use kdl_config::loader::{KdlLoader, LayerInput};
 use kdl_config::{
-    KdlDecode, KdlNode, ParseConfig, RootMode, parse_config, parse_config_with_config, parse_node,
-    parse_node_with_config, parse_str, parse_str_roundtrip, parse_str_roundtrip_with_config,
-    parse_str_with_config,
+    FragmentSyntax, KdlDecode, KdlNode, ParseConfig, RootMode, parse_config,
+    parse_config_with_config, parse_node, parse_node_with_config, parse_str, parse_str_roundtrip,
+    parse_str_roundtrip_with_config, parse_str_with_config,
 };
 
 #[derive(Debug, PartialEq, KdlNode)]
@@ -73,12 +73,23 @@ fn assert_artifact(artifacts: &[ArtifactBinary], target: &str) {
 }
 
 #[test]
-fn fragment_expansion_remains_enabled_by_default() {
+fn sigil_fragment_expansion_is_enabled_by_default_and_preserves_from() {
     assert!(ParseConfig::default().expand_fragments);
+    assert_eq!(
+        ParseConfig::default().fragment_syntax,
+        FragmentSyntax::Sigil
+    );
 
     let input = format!("machina {{\n{ARTIFACT}}}\n");
-    let err =
-        parse_str::<MachinaDocument>(&input).expect_err("bare from is a directive by default");
+    let parsed = parse_str::<MachinaDocument>(&input).expect("bare from is ordinary in sigil mode");
+    assert_artifact(&parsed.artifacts, "linux-amd64-gnu");
+
+    let legacy = ParseConfig {
+        fragment_syntax: FragmentSyntax::LegacyKeywords,
+        ..ParseConfig::default()
+    };
+    let err = parse_str_with_config::<MachinaDocument>(&input, &legacy)
+        .expect_err("bare from remains a directive in explicit legacy mode");
     assert!(
         err.to_string()
             .contains("from nodes must have a fragment name argument"),
@@ -136,7 +147,12 @@ fn raw_parse_helpers_honor_fragment_config() {
     let input = "config { from value=\"producer/output\" }";
     let config = fragments_disabled(RootMode::Strict);
 
-    assert!(parse_config(input).is_err());
+    assert!(parse_config(input).is_ok());
+    let legacy = ParseConfig {
+        fragment_syntax: FragmentSyntax::LegacyKeywords,
+        ..ParseConfig::default()
+    };
+    assert!(parse_config_with_config(input, &legacy).is_err());
     let document = parse_config_with_config(input, &config).unwrap();
     let from = document
         .child("config")
@@ -147,7 +163,8 @@ fn raw_parse_helpers_honor_fragment_config() {
         Some("producer/output")
     );
 
-    assert!(parse_node(input).is_err());
+    assert!(parse_node(input).is_ok());
+    assert!(parse_node_with_config(input, &legacy).is_err());
     let node = parse_node_with_config(input, &config).unwrap();
     assert!(node.child("from").is_some());
 }

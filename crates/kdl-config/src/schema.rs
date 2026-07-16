@@ -164,23 +164,42 @@ pub fn tagged_child_hoisted_prop(
     }
 }
 
-/// Build a schema node for `fragment "name" <type> { ... }`.
+/// Build a schema node for a sigil declaration, `&name <type> { ... }`.
 pub fn fragment_node_schema(definitions: &SchemaRegistry) -> KdlNodeSchema {
+    fragment_node_schema_for_syntax(definitions, crate::FragmentSyntax::Sigil)
+}
+
+/// Build a fragment declaration schema for a selected fragment language.
+pub fn fragment_node_schema_for_syntax(
+    definitions: &SchemaRegistry,
+    syntax: crate::FragmentSyntax,
+) -> KdlNodeSchema {
     let mut names: Vec<String> = definitions.definitions.keys().cloned().collect();
     names.sort();
     let def_refs: Vec<SchemaRef> = names.iter().cloned().map(SchemaRef::Ref).collect();
     let allowed = SchemaRef::Choice(def_refs);
 
     let mut schema = KdlNodeSchema::default();
-    schema.name = Some("fragment".to_string());
-    schema.description = Some("Typed fragment definition".to_string());
-    schema.values.push(SchemaValue {
-        ty: SchemaType::String,
-        required: true,
-        description: Some("Fragment name".to_string()),
-        enum_values: None,
-        validations: vec![],
-    });
+    match syntax {
+        crate::FragmentSyntax::Sigil => {
+            schema.name = None;
+            schema.description = Some(
+                "Typed fragment declaration; the unquoted node name is &<fragment-name>"
+                    .to_string(),
+            );
+        }
+        crate::FragmentSyntax::LegacyKeywords => {
+            schema.name = Some("fragment".to_string());
+            schema.description = Some("Legacy typed fragment definition".to_string());
+            schema.values.push(SchemaValue {
+                ty: SchemaType::String,
+                required: true,
+                description: Some("Fragment name".to_string()),
+                enum_values: None,
+                validations: vec![],
+            });
+        }
+    }
     schema.values.push(SchemaValue {
         ty: SchemaType::String,
         required: true,
