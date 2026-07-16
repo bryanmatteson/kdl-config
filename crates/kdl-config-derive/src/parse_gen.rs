@@ -177,10 +177,13 @@ pub fn generate_parse_impl(
     let cross_field_validations = generate_cross_field_validations(fields, &struct_name_str);
     let struct_validations = generate_struct_validations(struct_attrs, &struct_name_str);
     let post_decode = generate_post_decode_hook(struct_attrs, &struct_name_str);
+    let expand_fragments = struct_attrs.fragments.unwrap_or(true);
 
     quote! {
         #[automatically_derived]
         impl ::kdl_config::KdlDecode for #struct_name {
+            const EXPAND_FRAGMENTS: bool = #expand_fragments;
+
             #[allow(clippy::result_large_err)]
             fn decode(node: &::kdl_config::KdlNode, ctx: &::kdl_config::DecodeContext) -> ::core::result::Result<Self, ::kdl_config::KdlConfigError> {
                 let result = (|| {

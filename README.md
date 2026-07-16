@@ -40,10 +40,12 @@ fn main() {
 
 ## Parse Config and Root Wrapping
 
-`parse_str_with_config` accepts a `ParseConfig` with `root_mode`:
+`parse_str_with_config` accepts a `ParseConfig` with root and preprocessing controls:
 
 - `RootMode::Strict` (default): input must contain exactly one top-level node.
 - `RootMode::WrapExpectedNode { name }`: if parsing fails due to multiple top-level nodes or root name mismatch, input is retried as `name { ... }`.
+- `RootMode::Document { name }`: always treat the document body as the children of an implicit `name { ... }` wrapper.
+- `expand_fragments` (default `true`): run the `fragment`/`with`/`from` preprocessor before typed decoding. Set it to `false` for dialects that use those names as ordinary nodes.
 
 ```rust
 use kdl_config::{ParseConfig, RootMode, parse_str_with_config};
@@ -69,6 +71,19 @@ count 10
 )
 .unwrap();
 ```
+
+For a whole typed dialect, put the policy on its root derive instead:
+
+```rust
+#[derive(kdl_config::KdlNode)]
+#[kdl(node = "machina", fragments = false)]
+struct MachinaDocument {
+    #[kdl(children, name = "artifact.binary")]
+    artifacts: Vec<ArtifactBinary>,
+}
+```
+
+The derive policy is honored by typed string parsing, round-trip parsing, and typed `KdlLoader` loads. Untyped helpers have no root type to inspect, so use `parse_config_with_config`, `parse_node_with_config`, or `loader::load_kdl_file_with_config` with `expand_fragments: false` there. A field-level fragment switch is not supported because preprocessing occurs before field routing; quote an individual literal reserved node name instead.
 
 ## Crate Architecture
 
@@ -372,8 +387,10 @@ Rules:
 - `with "<key>"` applies a template inside an existing parent node.
 - `from "<key>" <type> ...` materializes a new node from a template (top-level or sibling context).
 - Names are scoped by type, so the same key can be reused for different node types.
+- Bare `fragment`, `with`, and `from` node names are fragment directives. Quote one to use it as a literal field node, for example `"from" "upstream"`; derived rendering does this automatically.
+- Set `ParseConfig::expand_fragments` to `false`, or add `#[kdl(fragments = false)]` to the root derived type, when the entire dialect does not support fragments. In that mode bare `fragment`, `with`, and `from` nodes are passed directly to typed decoding as ordinary nodes.
 
-Fragments are fully expanded before `#[derive(Kdl)]` parsing runs – the application never sees `fragment`, `with`, or `from` nodes.
+When fragment expansion is enabled, fragments are fully expanded before `#[derive(Kdl)]` parsing runs – the application never sees directive nodes.
 
 ## Schema Generation
 

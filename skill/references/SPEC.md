@@ -33,6 +33,7 @@ All inside `#[kdl(...)]` on the struct.
 | `skip_serialize_none` | bare or `= bool` | — | off |
 | `skip_serialize_empty_collections` | bare or `= bool` | — | off |
 | `deny_unknown` | bare | — | off |
+| `fragments` | `= bool` | `true` `false` | on |
 | `validate` | `validate(func = "path")` or `validate(func("path"))` | fn path | — |
 | `post_decode` | `= "path"` or `post_decode(func = "path")` | fn path | — |
 | `schema(...)` | nested: `name`, `description`/`desc`, `deny_unknown`, `allow_unknown` | — | — |
@@ -346,7 +347,10 @@ Signature: `fn(&Self) -> Result<(), String>`. Runs after all field validations.
 | `with` | `with "key"` | Expand template into parent's children |
 | `from` | `from "key" <type> …` | Materialize new node from template |
 
-Fragments expand **before** typed parsing. Override values by placing children after `with`.
+Fragments expand **before** typed parsing when expansion is enabled. Override values by placing children after `with`.
+Only bare `fragment`, `with`, and `from` node names are directives. A quoted node name is literal (`"from" "upstream"`), and canonical derived rendering quotes reserved literal node names automatically.
+
+`ParseConfig::expand_fragments = false` disables the preprocessor for that call. `#[kdl(fragments = false)]` disables it for typed entry points rooted at that derived type, including typed layered loading and round-trip parsing. With expansion disabled, all three reserved names are ordinary nodes. Untyped parse/load APIs require a config-aware function. There is no field-level `fragments` attribute because preprocessing precedes field routing.
 
 ---
 

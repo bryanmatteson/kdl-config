@@ -51,12 +51,13 @@ pub use node_ext::{
     update_or_insert_positional,
 };
 pub use node_path::NodePath;
-pub use parse::{parse_config, parse_node};
+pub use parse::{parse_config, parse_config_with_config, parse_node, parse_node_with_config};
 pub use render::{
-    NodeRenderer, escape_string, insert_arg, insert_attr, is_valid_identifier, render_child_node,
-    render_flatten, render_key, render_key_with_repr, render_node, render_value, render_value_node,
-    render_value_node_scalar, render_value_with_repr, replace_node_name, value_node, value_to_kdl,
-    value_to_kdl_values, write_indent,
+    NodeRenderer, escape_string, insert_arg, insert_attr, is_valid_identifier, new_kdl_node,
+    render_child_node, render_flatten, render_key, render_key_with_repr, render_node,
+    render_node_name, render_node_name_with_repr, render_value, render_value_node,
+    render_value_node_scalar, render_value_with_repr, replace_node_name, set_kdl_node_name,
+    value_node, value_to_kdl, value_to_kdl_values, write_indent,
 };
 pub use resolve::{decode_at, decode_at_with_config, node_at};
 pub use round_trip::{RoundTripAst, parse_str_roundtrip, parse_str_roundtrip_with_config};
@@ -65,6 +66,13 @@ pub use types::{MergeModifierPolicy, Modifier, Node, NodeLocation as NodeLocatio
 
 /// Trait for decoding a typed configuration from a KDL Node.
 pub trait KdlDecode: Sized {
+    /// Whether typed parse entry points should run fragment expansion before
+    /// decoding this type.
+    ///
+    /// Derives set this to `false` for `#[kdl(fragments = false)]`. Manual
+    /// implementations retain the default fragment-aware behavior.
+    const EXPAND_FRAGMENTS: bool = true;
+
     fn decode(node: &KdlNode, ctx: &DecodeContext) -> Result<Self, KdlConfigError>;
 }
 
@@ -88,6 +96,8 @@ pub trait KdlEncode {
 }
 
 impl<T: KdlDecode> KdlDecode for Box<T> {
+    const EXPAND_FRAGMENTS: bool = T::EXPAND_FRAGMENTS;
+
     fn decode(node: &KdlNode, ctx: &DecodeContext) -> Result<Self, KdlConfigError> {
         T::decode(node, ctx).map(Box::new)
     }
@@ -155,6 +165,15 @@ pub fn parse_str_with_config<T: KdlDecode>(
     contents: &str,
     config: &ParseConfig,
 ) -> Result<T, KdlConfigError> {
+    let mut effective_config = config.clone();
+    effective_config.expand_fragments &= T::EXPAND_FRAGMENTS;
+    parse_str_with_effective_config(contents, &effective_config)
+}
+
+fn parse_str_with_effective_config<T: KdlDecode>(
+    contents: &str,
+    config: &ParseConfig,
+) -> Result<T, KdlConfigError> {
     // `RootMode::Document` always wraps the document body before parsing.
     // The wrapper name is internal-only and is stripped back out on render
     // by callers that want flat output.
@@ -162,14 +181,16 @@ pub fn parse_str_with_config<T: KdlDecode>(
         let wrapped = format!("{name} {{\n{contents}\n}}\n");
         let mut strict = config.clone();
         strict.root_mode = RootMode::Strict;
-        return parse_str_with_config(&wrapped, &strict);
+        return parse_str_with_effective_config(&wrapped, &strict);
     }
 
     let mut doc: KdlDocument = contents
         .parse()
         .map_err(|e: kdl::KdlError| KdlConfigError::from_kdl_parse_error("KDL Document", e))?;
     let source = Source::new(contents.to_string());
-    crate::fragments::expand_fragments(&mut doc, Some(&source))?;
+    if config.expand_fragments {
+        crate::fragments::expand_fragments(&mut doc, Some(&source))?;
+    }
     let ctx = DecodeContext::new(config, Some(&source));
     let nodes = doc.nodes();
     let decoded = match nodes.len() {
@@ -197,7 +218,7 @@ pub fn parse_str_with_config<T: KdlDecode>(
                 let wrapped = format!("{name} {{\n{contents}\n}}\n");
                 let mut strict = config.clone();
                 strict.root_mode = RootMode::Strict;
-                parse_str_with_config(&wrapped, &strict)
+                parse_str_with_effective_config(&wrapped, &strict)
             } else {
                 Err(err)
             }

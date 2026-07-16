@@ -458,7 +458,7 @@ fn generate_update_value(field: &FieldInfo, access: &FieldAccessor) -> TokenStre
                         }
                     }
                     if target_child.is_none() {
-                        let new_child = ::kdl_config::KdlNode::new(#kdl_key);
+                        let new_child = ::kdl_config::new_kdl_node(#kdl_key);
                         let children = node.ensure_children();
                         children.nodes_mut().push(new_child);
                         let last = children.nodes().len() - 1;
@@ -490,7 +490,7 @@ fn generate_update_value(field: &FieldInfo, access: &FieldAccessor) -> TokenStre
                     }
                 }
                 if target_child.is_none() {
-                    let new_child = ::kdl_config::KdlNode::new(#kdl_key);
+                    let new_child = ::kdl_config::new_kdl_node(#kdl_key);
                     let children = node.ensure_children();
                     children.nodes_mut().push(new_child);
                     let last = children.nodes().len() - 1;
@@ -520,7 +520,7 @@ fn generate_update_value(field: &FieldInfo, access: &FieldAccessor) -> TokenStre
                     }
                 }
                 if target_child.is_none() {
-                    let new_child = ::kdl_config::KdlNode::new(#kdl_key);
+                    let new_child = ::kdl_config::new_kdl_node(#kdl_key);
                     let children = node.ensure_children();
                     children.nodes_mut().push(new_child);
                     let last = children.nodes().len() - 1;
@@ -552,7 +552,7 @@ fn generate_update_value(field: &FieldInfo, access: &FieldAccessor) -> TokenStre
                 }
             }
             if target_child.is_none() {
-                let new_child = ::kdl_config::KdlNode::new(#kdl_key);
+                let new_child = ::kdl_config::new_kdl_node(#kdl_key);
                 let children = node.ensure_children();
                 children.nodes_mut().push(new_child);
                 let last = children.nodes().len() - 1;
@@ -589,10 +589,10 @@ fn generate_update_modifier(field: &FieldInfo, access: &FieldAccessor) -> TokenS
                 ::kdl_config::Modifier::Replace => format!("!{}", base),
                 ::kdl_config::Modifier::Flatten => format!("~{}", base),
             };
-            node.set_name(name);
+            ::kdl_config::set_kdl_node_name(node, name);
         } else {
             let base = node.base_name().to_string();
-            node.set_name(base);
+            ::kdl_config::set_kdl_node_name(node, base);
         }
     }
 }
@@ -1170,7 +1170,7 @@ fn generate_collection_key_set(selector: &SelectorAst, target: TokenStream) -> T
         }
         SelectorAst::Name => {
             quote! {
-                (#target).set_name(key.to_string());
+                ::kdl_config::set_kdl_node_name(#target, key.to_string());
             }
         }
         SelectorAst::Func(_) => {

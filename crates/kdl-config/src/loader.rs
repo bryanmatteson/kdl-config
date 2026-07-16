@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use crate::layer::{LayerMerge, merge_layers_with};
 use crate::{
-    KdlConfigError, KdlDecode, MergeModifierPolicy, Modifier, Node, ParseConfig, parse_config,
-    parse_str_with_config, render_node,
+    KdlConfigError, KdlDecode, MergeModifierPolicy, Modifier, Node, ParseConfig,
+    parse_config_with_config, parse_str_with_config, render_node,
 };
 
 /// Errors that can occur while loading config layers.
@@ -180,8 +180,13 @@ pub struct LoadWithReport<T> {
 
 /// Load a single KDL file into a parsed Node.
 pub fn load_kdl_file(path: &Path) -> Result<Node, LoadError> {
+    load_kdl_file_with_config(path, &ParseConfig::default())
+}
+
+/// Load a single KDL file into a parsed Node using `config`.
+pub fn load_kdl_file_with_config(path: &Path, config: &ParseConfig) -> Result<Node, LoadError> {
     let contents = std::fs::read_to_string(path)?;
-    Ok(parse_config(&contents)?)
+    Ok(parse_config_with_config(&contents, config)?)
 }
 
 /// Builder for loading layered configurations from multiple sources.
@@ -256,8 +261,13 @@ impl KdlLoader {
 
     /// Load all layers into parsed nodes using effective precedence order.
     pub fn load_layers(&self) -> Result<Vec<Node>, LoadError> {
+        self.load_layers_with_config(&ParseConfig::default())
+    }
+
+    /// Load all layers using `config`, in effective precedence order.
+    pub fn load_layers_with_config(&self, config: &ParseConfig) -> Result<Vec<Node>, LoadError> {
         Ok(self
-            .load_layers_with_meta()?
+            .load_layers_with_meta_and_config(config)?
             .into_iter()
             .map(|layer| layer.node)
             .collect())
@@ -265,6 +275,14 @@ impl KdlLoader {
 
     /// Load all layers into parsed nodes with metadata.
     pub fn load_layers_with_meta(&self) -> Result<Vec<LoadedLayer>, LoadError> {
+        self.load_layers_with_meta_and_config(&ParseConfig::default())
+    }
+
+    /// Load all layers using `config`, preserving source metadata.
+    pub fn load_layers_with_meta_and_config(
+        &self,
+        config: &ParseConfig,
+    ) -> Result<Vec<LoadedLayer>, LoadError> {
         let mut ordered: Vec<(usize, &LayerSpec)> = self.layers.iter().enumerate().collect();
         ordered.sort_by(|(left_idx, left), (right_idx, right)| {
             left.meta
@@ -275,10 +293,11 @@ impl KdlLoader {
 
         let mut loaded = Vec::with_capacity(ordered.len());
         for (_, spec) in ordered {
-            let parsed = parse_layer_input(&spec.input).map_err(|source| LoadError::Layer {
-                id: spec.meta.id.clone(),
-                source: Box::new(source),
-            })?;
+            let parsed =
+                parse_layer_input(&spec.input, config).map_err(|source| LoadError::Layer {
+                    id: spec.meta.id.clone(),
+                    source: Box::new(source),
+                })?;
             loaded.push(LoadedLayer {
                 meta: spec.meta.clone(),
                 node: parsed,
@@ -290,7 +309,12 @@ impl KdlLoader {
 
     /// Load all layers and merge into a single root node.
     pub fn load_merged(&self) -> Result<Node, LoadError> {
-        let layers = self.load_layers()?;
+        self.load_merged_with_config(&ParseConfig::default())
+    }
+
+    /// Load all layers using `config` and merge them into a single root node.
+    pub fn load_merged_with_config(&self, config: &ParseConfig) -> Result<Node, LoadError> {
+        let layers = self.load_layers_with_config(config)?;
         Ok(merge_layers_with(&layers, self.merge_mode))
     }
 
@@ -314,13 +338,15 @@ impl KdlLoader {
         &self,
         config: &ParseConfig,
     ) -> Result<LoadWithReport<T>, LoadError> {
-        let loaded_layers = self.load_layers_with_meta()?;
+        let mut effective_config = config.clone();
+        effective_config.expand_fragments &= T::EXPAND_FRAGMENTS;
+        let loaded_layers = self.load_layers_with_meta_and_config(&effective_config)?;
         let layer_nodes: Vec<Node> = loaded_layers
             .iter()
             .map(|layer| layer.node.clone())
             .collect();
         let merged = merge_layers_with(&layer_nodes, self.merge_mode);
-        let value = parse_merged_with_config(&merged, config)?;
+        let value = parse_merged_with_config(&merged, &effective_config)?;
         let report = build_load_report(&loaded_layers, self.merge_mode);
 
         Ok(LoadWithReport {
@@ -331,10 +357,10 @@ impl KdlLoader {
     }
 }
 
-fn parse_layer_input(input: &LayerInput) -> Result<Node, LoadError> {
+fn parse_layer_input(input: &LayerInput, config: &ParseConfig) -> Result<Node, LoadError> {
     match input {
-        LayerInput::File(path) => load_kdl_file(path),
-        LayerInput::Text { content, .. } => Ok(parse_config(content)?),
+        LayerInput::File(path) => load_kdl_file_with_config(path, config),
+        LayerInput::Text { content, .. } => Ok(parse_config_with_config(content, config)?),
         LayerInput::Node(node) => {
             if node.name.is_empty() {
                 Ok(node.clone())

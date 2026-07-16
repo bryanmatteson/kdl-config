@@ -277,6 +277,21 @@ Reject unknown attrs or child nodes.
 
 Use this on strict, user-authored config surfaces where typos should become errors immediately.
 
+### `fragments = false`
+
+Disables fragment preprocessing for typed entry points whose root type carries this declaration.
+
+```rust
+#[derive(KdlNode)]
+#[kdl(node = "machina", fragments = false)]
+struct MachinaDocument {
+    #[kdl(children, name = "artifact.binary")]
+    artifacts: Vec<ArtifactBinary>,
+}
+```
+
+Use this when the whole KDL dialect treats `fragment`, `with`, and `from` as ordinary node names. The equivalent call-site policy is `ParseConfig { expand_fragments: false, ..ParseConfig::default() }`. Untyped helpers must use their config-aware forms. There is no field-level form because preprocessing runs before derive field routing; quote an individual literal reserved name when expansion otherwise remains enabled.
+
 ### `selector = ...`
 
 Used primarily on tagged enums to specify where the discriminator comes from.
@@ -866,6 +881,10 @@ Use:
 - `fragment` to define reusable config blocks,
 - `with` to apply one inside an existing node,
 - `from` to materialize a new node from one.
+
+These three names are directives only when authored as bare node names while fragment expansion is enabled. Quote a literal field node such as `"from" "upstream"`; canonical derived rendering applies that quote automatically so the field survives fragment expansion.
+
+If fragments are outside the language contract, use `ParseConfig::expand_fragments = false` or `#[kdl(fragments = false)]` on the root type. Then the preprocessor is not called and bare `fragment`, `with`, and `from` nodes reach the derive decoder unchanged. Typed layered loading and round-trip parsing honor the same policy.
 
 When explaining a config system, distinguish clearly between:
 1. authored fragment syntax,

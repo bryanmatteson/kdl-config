@@ -1,7 +1,7 @@
 use std::fmt::Write;
 
 use crate::types::{Modifier, Node, Value};
-use kdl::KdlValue;
+use kdl::{KdlIdentifier, KdlNode, KdlValue};
 
 pub fn escape_string(s: &str) -> String {
     let mut result = String::with_capacity(s.len() + 2);
@@ -52,6 +52,43 @@ pub fn render_key(key: &str) -> String {
     } else {
         escape_string(key)
     }
+}
+
+/// Render a node name, quoting fragment directive names so they remain literal nodes.
+pub fn render_node_name(name: &str) -> String {
+    if crate::fragments::is_fragment_directive_name(name) {
+        escape_string(name)
+    } else {
+        render_key(name)
+    }
+}
+
+pub fn render_node_name_with_repr(name: &str, repr: Option<&str>) -> String {
+    if let Some(repr) = repr {
+        repr.to_string()
+    } else {
+        render_node_name(name)
+    }
+}
+
+/// Construct an AST node whose reserved fragment-directive name is explicitly literal.
+pub fn new_kdl_node(name: impl Into<String>) -> KdlNode {
+    let name = name.into();
+    let mut ident = KdlIdentifier::from(name.clone());
+    if crate::fragments::is_fragment_directive_name(&name) {
+        ident.set_repr(escape_string(&name));
+    }
+    KdlNode::new(ident)
+}
+
+/// Set an AST node name while preserving the literal/directive distinction.
+pub fn set_kdl_node_name(node: &mut KdlNode, name: impl Into<String>) {
+    let name = name.into();
+    let mut ident = KdlIdentifier::from(name.clone());
+    if crate::fragments::is_fragment_directive_name(&name) {
+        ident.set_repr(escape_string(&name));
+    }
+    node.set_name(ident);
 }
 
 pub fn render_key_with_repr(key: &str, repr: Option<&str>) -> String {
@@ -265,7 +302,7 @@ impl NodeRenderer {
         let name = format!(
             "{}{}",
             modifier,
-            render_key_with_repr(&self.name, name_repr)
+            render_node_name_with_repr(&self.name, name_repr)
         );
         result.push_str(&name);
 
@@ -315,9 +352,9 @@ impl crate::KdlRender for Node {
             (name, None)
         };
         let render_name = if use_self_name {
-            render_key_with_repr(&self.name, self.name_repr.as_deref())
+            render_node_name_with_repr(&self.name, self.name_repr.as_deref())
         } else {
-            render_key(name)
+            render_node_name(name)
         };
         let modifier = if self.modifier != Modifier::Inherit
             && (repr_for_modifier.is_some() || !is_valid_identifier(name_for_modifier))
@@ -371,7 +408,7 @@ impl crate::KdlRender for Node {
 }
 
 pub fn render_value_node(name: &str, values: &[Value]) -> String {
-    let mut result = render_key(name);
+    let mut result = render_node_name(name);
     for value in values {
         result.push(' ');
         result.push_str(&render_value(value));
@@ -476,7 +513,7 @@ pub fn insert_attr(rendered: &str, key: &str, value: &str) -> String {
 }
 
 pub fn replace_node_name(rendered: &str, name: &str) -> String {
-    let replacement = render_key(name);
+    let replacement = render_node_name(name);
     if let Some(pos) = rendered.find(' ') {
         format!("{}{}", replacement, &rendered[pos..])
     } else if let Some(pos) = rendered.find('{') {

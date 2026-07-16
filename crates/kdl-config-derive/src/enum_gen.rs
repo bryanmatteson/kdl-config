@@ -154,6 +154,7 @@ pub fn generate_enum_impl(input: &DeriveInput, data: &DataEnum) -> syn::Result<T
     let enum_name = &input.ident;
     let enum_name_str = enum_name.to_string();
     let struct_attrs = parse_struct_attrs(&input.attrs)?;
+    let expand_fragments = struct_attrs.fragments.unwrap_or(true);
 
     let mut variants: Vec<VariantInfo> = Vec::new();
 
@@ -271,6 +272,8 @@ pub fn generate_enum_impl(input: &DeriveInput, data: &DataEnum) -> syn::Result<T
     Ok(quote! {
         #[automatically_derived]
         impl ::kdl_config::KdlDecode for #enum_name {
+            const EXPAND_FRAGMENTS: bool = #expand_fragments;
+
             #[allow(clippy::result_large_err)]
             fn decode(node: &::kdl_config::KdlNode, ctx: &::kdl_config::DecodeContext) -> ::core::result::Result<Self, ::kdl_config::KdlConfigError> {
                 use ::kdl_config::KdlNodeExt as _;
@@ -537,7 +540,7 @@ fn generate_render_arm(
         VariantKind::Unit => {
             quote! {
                 Self::#variant_ident => {
-                    let rendered = ::kdl_config::render_key(name);
+                    let rendered = ::kdl_config::render_node_name(name);
                     #discr_render
                 }
             }
@@ -749,7 +752,7 @@ fn generate_discriminator_set(select: &SelectSpec, value_expr: &TokenStream) -> 
                     ::kdl_config::KdlValue::String(s) => s,
                     other => other.to_string(),
                 };
-                node.set_name(name);
+                ::kdl_config::set_kdl_node_name(node, name);
             }
         }
         SelectorAst::Func(_) => {
@@ -800,7 +803,7 @@ fn generate_discriminator_set(select: &SelectSpec, value_expr: &TokenStream) -> 
                                     ::kdl_config::KdlValue::String(s) => s,
                                     other => other.to_string(),
                                 };
-                                node.set_name(name);
+                                ::kdl_config::set_kdl_node_name(node, name);
                                 set = true;
                             }
                         });

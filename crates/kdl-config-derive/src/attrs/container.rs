@@ -67,6 +67,8 @@ pub struct StructAttrs {
     pub selector_spec: Option<super::types::SelectSpec>,
     /// Whether to deny unknown fields/attributes.
     pub deny_unknown: Option<bool>,
+    /// Whether typed entry points should expand fragment directives before decoding.
+    pub fragments: Option<bool>,
     /// Schema overrides.
     pub schema: StructSchemaOverride,
     /// Validation rules parsed from `#[kdl(validate(...))]` or `#[kdl(validate = "...")]`.

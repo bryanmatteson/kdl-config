@@ -1,3 +1,4 @@
+use crate::ParseConfig;
 use crate::context::LineIndex;
 use crate::error::KdlConfigError;
 use crate::fragments::expand_fragments;
@@ -7,6 +8,17 @@ use crate::types::{Node, Value};
 use kdl::{KdlDocument, KdlNode, KdlValue};
 
 pub fn parse_config(contents: &str) -> Result<Node, KdlConfigError> {
+    parse_config_with_config(contents, &ParseConfig::default())
+}
+
+/// Parse a KDL document into the untyped [`Node`] tree using `config`.
+///
+/// Set [`ParseConfig::expand_fragments`] to `false` to preserve `fragment`,
+/// `with`, and `from` as ordinary nodes.
+pub fn parse_config_with_config(
+    contents: &str,
+    config: &ParseConfig,
+) -> Result<Node, KdlConfigError> {
     let mut document: KdlDocument = contents
         .parse()
         .map_err(|e: kdl::KdlError| KdlConfigError::from_kdl_parse_error("KDL Document", e))?;
@@ -14,7 +26,9 @@ pub fn parse_config(contents: &str) -> Result<Node, KdlConfigError> {
     let mut root = Node::new();
     let index = LineIndex::new(contents);
 
-    expand_fragments(&mut document, Some(&index))?;
+    if config.expand_fragments {
+        expand_fragments(&mut document, Some(&index))?;
+    }
 
     for (idx, node) in document.nodes().iter().enumerate() {
         let child = parse_kdl_node(node, &index, None, idx)?;
@@ -25,11 +39,24 @@ pub fn parse_config(contents: &str) -> Result<Node, KdlConfigError> {
 }
 
 pub fn parse_node(contents: &str) -> Result<Node, KdlConfigError> {
+    parse_node_with_config(contents, &ParseConfig::default())
+}
+
+/// Parse exactly one KDL node into the untyped [`Node`] form using `config`.
+///
+/// Set [`ParseConfig::expand_fragments`] to `false` to preserve `fragment`,
+/// `with`, and `from` as ordinary nodes.
+pub fn parse_node_with_config(
+    contents: &str,
+    config: &ParseConfig,
+) -> Result<Node, KdlConfigError> {
     let mut document: KdlDocument = contents
         .parse()
         .map_err(|e: kdl::KdlError| KdlConfigError::from_kdl_parse_error("KDL Node", e))?;
 
-    expand_fragments(&mut document, Some(&LineIndex::new(contents)))?;
+    if config.expand_fragments {
+        expand_fragments(&mut document, Some(&LineIndex::new(contents)))?;
+    }
     let nodes = document.nodes();
     match nodes.len() {
         0 => Err(KdlConfigError::custom(

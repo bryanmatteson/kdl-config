@@ -63,6 +63,11 @@ pub struct ParseConfig {
     pub default_flag_style: FlagStyle,
     pub default_conflict: ConflictPolicy,
     pub deny_unknown: bool,
+    /// Expand `fragment`, `with`, and `from` directives before decoding.
+    ///
+    /// Disable this for KDL dialects that use those names as ordinary nodes.
+    /// Fragment expansion remains enabled by default for compatibility.
+    pub expand_fragments: bool,
     pub root_mode: RootMode,
 }
 
@@ -74,6 +79,7 @@ impl Default for ParseConfig {
             default_flag_style: FlagStyle::Both,
             default_conflict: ConflictPolicy::Error,
             deny_unknown: false,
+            expand_fragments: true,
             root_mode: RootMode::Strict,
         }
     }

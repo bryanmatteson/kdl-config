@@ -706,7 +706,7 @@ fn render_value_fields(
                         match #bool_mode_tokens {
                             ::kdl_config::BoolMode::PresenceOnly => {
                                 if *value {
-                                    let rendered = ::kdl_config::render_key(#key);
+                                    let rendered = ::kdl_config::render_node_name(#key);
                                     value_nodes.push((#key.to_string(), idx, rendered));
                                     idx += 1;
                                 }
@@ -725,7 +725,7 @@ fn render_value_fields(
                     match #bool_mode_tokens {
                         ::kdl_config::BoolMode::PresenceOnly => {
                             if #bool_value {
-                                let rendered = ::kdl_config::render_key(#key);
+                                let rendered = ::kdl_config::render_node_name(#key);
                                 value_nodes.push((#key.to_string(), idx, rendered));
                                 idx += 1;
                             }

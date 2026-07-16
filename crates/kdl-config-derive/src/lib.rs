@@ -39,6 +39,7 @@ fn derive_kdl_node_impl(input: &DeriveInput) -> syn::Result<proc_macro2::TokenSt
     match &input.data {
         Data::Struct(data) => {
             let struct_attrs = parse_struct_attrs(&input.attrs)?;
+            let expand_fragments = struct_attrs.fragments.unwrap_or(true);
 
             match &data.fields {
                 Fields::Named(named) => {
@@ -227,6 +228,8 @@ fn derive_kdl_node_impl(input: &DeriveInput) -> syn::Result<proc_macro2::TokenSt
                     let parse_impl = quote::quote! {
                         #[automatically_derived]
                         impl ::kdl_config::KdlDecode for #struct_name {
+                            const EXPAND_FRAGMENTS: bool = #expand_fragments;
+
                             #[allow(clippy::result_large_err)]
                             fn decode(node: &::kdl_config::KdlNode, ctx: &::kdl_config::DecodeContext) -> ::core::result::Result<Self, ::kdl_config::KdlConfigError> {
                                 let result = (|| {
@@ -280,6 +283,8 @@ fn derive_kdl_node_impl(input: &DeriveInput) -> syn::Result<proc_macro2::TokenSt
                     let parse_impl = quote::quote! {
                         #[automatically_derived]
                         impl ::kdl_config::KdlDecode for #struct_name {
+                            const EXPAND_FRAGMENTS: bool = #expand_fragments;
+
                             #[allow(clippy::result_large_err)]
                             fn decode(node: &::kdl_config::KdlNode, ctx: &::kdl_config::DecodeContext) -> ::core::result::Result<Self, ::kdl_config::KdlConfigError> {
                                 let result = (|| {

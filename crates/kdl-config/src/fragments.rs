@@ -42,20 +42,36 @@ struct InferredFragmentType {
 
 type InferredTypeMap = HashMap<String, InferredFragmentType>;
 
-fn is_definition_node_name(name: &str) -> bool {
-    name == "fragment"
+pub(crate) fn is_fragment_directive_name(name: &str) -> bool {
+    matches!(name, "fragment" | "with" | "from")
 }
 
-fn is_definition_node(node: &KdlNode) -> bool {
-    is_definition_node_name(node.base_name())
+fn has_quoted_name(node: &KdlNode) -> bool {
+    node.name()
+        .repr()
+        .map(|repr| {
+            repr.starts_with('"')
+                || repr.starts_with('#')
+                || repr.starts_with('r')
+                || repr.is_empty()
+        })
+        .unwrap_or(false)
+}
+
+fn is_fragment_directive_node(node: &KdlNode, name: &str) -> bool {
+    node.base_name() == name && !has_quoted_name(node)
+}
+
+pub(crate) fn is_definition_node(node: &KdlNode) -> bool {
+    is_fragment_directive_node(node, "fragment")
 }
 
 fn is_with_node(node: &KdlNode) -> bool {
-    node.base_name() == "with"
+    is_fragment_directive_node(node, "with")
 }
 
 fn is_from_node(node: &KdlNode) -> bool {
-    node.base_name() == "from"
+    is_fragment_directive_node(node, "from")
 }
 
 fn reference_label(node: &KdlNode) -> &'static str {

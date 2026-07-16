@@ -1,7 +1,7 @@
 //! Processed field information for code generation.
 
 use proc_macro2::Span;
-use syn::{Field, Ident, Type, spanned::Spanned};
+use syn::{Field, Ident, Type, ext::IdentExt, spanned::Spanned};
 
 use super::container::StructAttrs;
 use super::field::{FieldAttrs, FieldPlacement, FieldSchemaOverride};
@@ -71,7 +71,7 @@ impl FieldInfo {
             .clone()
             .ok_or_else(|| syn::Error::new(field.span(), "tuple structs are not supported"))?;
 
-        let field_name = ident.to_string();
+        let field_name = ident.unraw().to_string();
         let kdl_key = attrs
             .name
             .clone()

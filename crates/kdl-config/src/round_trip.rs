@@ -1,6 +1,6 @@
 use crate::{
-    DecodeContext, KdlConfigError, KdlDecode, KdlDocument, KdlNodeExt, KdlUpdate, ParseConfig,
-    RootMode, Source, UpdateContext,
+    DecodeContext, KdlConfigError, KdlDecode, KdlDocument, KdlUpdate, ParseConfig, RootMode,
+    Source, UpdateContext,
 };
 
 /// How the top-level document was wrapped (if at all) when the AST was
@@ -67,6 +67,9 @@ impl<T: KdlUpdate> RoundTripAst<T> {
     }
 
     pub fn to_kdl_fragment_aware(&mut self) -> Result<String, KdlConfigError> {
+        if !self.config.expand_fragments {
+            return self.to_kdl();
+        }
         if !self.dirty {
             return Ok(self.original.clone());
         }
@@ -110,6 +113,10 @@ pub fn parse_str_roundtrip_with_config<T: KdlDecode + KdlUpdate>(
     contents: &str,
     config: &ParseConfig,
 ) -> Result<RoundTripAst<T>, KdlConfigError> {
+    let mut effective_config = config.clone();
+    effective_config.expand_fragments &= T::EXPAND_FRAGMENTS;
+    let config = &effective_config;
+
     // `RootMode::Document` always wraps the document body before parsing.
     // Round-trip uses `RootWrap::Wrapped` so render emits the body back as
     // a flat document (matching the on-disk shape).
@@ -146,7 +153,9 @@ fn parse_str_roundtrip_with_config_inner<T: KdlDecode + KdlUpdate>(
         .map_err(|e: kdl::KdlError| KdlConfigError::from_kdl_parse_error("KDL Document", e))?;
     let source = Source::new(parser_input.to_string());
     let mut expanded = doc.clone();
-    crate::fragments::expand_fragments(&mut expanded, Some(&source))?;
+    if config.expand_fragments {
+        crate::fragments::expand_fragments(&mut expanded, Some(&source))?;
+    }
     let ctx = DecodeContext::new(config, Some(&source));
     let nodes = expanded.nodes();
     if nodes.is_empty() {
@@ -162,7 +171,7 @@ fn parse_str_roundtrip_with_config_inner<T: KdlDecode + KdlUpdate>(
         ));
     }
 
-    let root_index = find_root_index(&doc)?;
+    let root_index = find_root_index(&doc, config.expand_fragments)?;
     let node = &nodes[0];
     let value = T::decode(node, &ctx.with_root_node(node, 0))?;
     Ok(RoundTripAst {
@@ -206,10 +215,10 @@ fn render_wrapped_body(doc: &KdlDocument, root_index: usize) -> String {
     }
 }
 
-fn find_root_index(doc: &KdlDocument) -> Result<usize, KdlConfigError> {
+fn find_root_index(doc: &KdlDocument, expand_fragments: bool) -> Result<usize, KdlConfigError> {
     let mut root_index = None;
     for (idx, node) in doc.nodes().iter().enumerate() {
-        if node.base_name() == "fragment" {
+        if expand_fragments && crate::fragments::is_definition_node(node) {
             continue;
         }
         if root_index.is_some() {

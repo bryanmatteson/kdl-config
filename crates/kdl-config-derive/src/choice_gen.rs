@@ -9,6 +9,7 @@ use crate::attrs::{RenameStrategy, serde_rename_all_from_attrs, serde_rename_fro
 struct ChoiceEnumAttrs {
     rename_all: RenameStrategy,
     rename_all_explicit: bool,
+    fragments: Option<bool>,
 }
 
 #[derive(Debug, Default)]
@@ -45,6 +46,7 @@ pub fn generate_kdl_choice_impl(
     };
 
     let enum_attrs = parse_choice_enum_attrs(&input.attrs)?;
+    let expand_fragments = enum_attrs.fragments.unwrap_or(true);
 
     let mut variants: Vec<ChoiceVariantInfo> = Vec::new();
 
@@ -144,7 +146,7 @@ pub fn generate_kdl_choice_impl(
                 VariantKind::Newtype(_ty) => {
                     quote! {
                         Self::#ident(inner) => {
-                            node.set_name(#kdl_name.to_string());
+                            ::kdl_config::set_kdl_node_name(node, #kdl_name.to_string());
                             inner.update(node, ctx)?;
                         }
                     }
@@ -152,7 +154,7 @@ pub fn generate_kdl_choice_impl(
                 VariantKind::Unit => {
                     quote! {
                         Self::#ident => {
-                            node.set_name(#kdl_name.to_string());
+                            ::kdl_config::set_kdl_node_name(node, #kdl_name.to_string());
                             node.entries_mut().clear();
                             if let Some(children) = node.children_mut() {
                                 children.nodes_mut().clear();
@@ -240,6 +242,8 @@ pub fn generate_kdl_choice_impl(
     Ok(quote! {
         #[automatically_derived]
         impl ::kdl_config::KdlDecode for #enum_name {
+            const EXPAND_FRAGMENTS: bool = #expand_fragments;
+
             #[allow(clippy::result_large_err)]
             fn decode(
                 node: &::kdl_config::KdlNode,
@@ -348,6 +352,13 @@ fn apply_choice_enum_meta(
             }
         };
         result.rename_all_explicit = true;
+    } else if meta.path.is_ident("fragments") {
+        result.fragments = Some(if meta.input.peek(syn::Token![=]) {
+            let lit: syn::LitBool = meta.value()?.parse()?;
+            lit.value()
+        } else {
+            true
+        });
     } else if meta.path.is_ident("choice")
         || meta.path.is_ident("schema")
         || meta.path.is_ident("node")

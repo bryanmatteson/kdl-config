@@ -224,6 +224,14 @@ fn parse_struct_meta(
         Some("deny_unknown") => {
             result.deny_unknown = Some(true);
         }
+        Some("fragments") => {
+            result.fragments = Some(if meta.input.peek(syn::Token![=]) {
+                let lit: syn::LitBool = meta.value()?.parse()?;
+                lit.value()
+            } else {
+                true
+            });
+        }
         Some("validate") => {
             if meta.input.peek(syn::Token![=]) {
                 let value: Expr = meta.value()?.parse()?;
