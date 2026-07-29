@@ -6,17 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-07-29
+
 ### Added
 
 - `Identifier`, a validated string newtype that renders as a bare KDL
   identifier in canonical and round-trip output.
 - Struct-level `#[kdl(sort = "...")]` control for canonical, declaration, or
   lexicographical field ordering.
-
-## [0.4.0] - 2026-07-29
-
-### Added
-
 - Exact same-type cross-field validation, including explicit NaN rejection.
 - Runtime support for `i8`, `i16`, `isize`, `u8`, and `u16` fields.
 - Source filenames in file and imported-fragment diagnostics.
