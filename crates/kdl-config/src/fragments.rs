@@ -1,3 +1,5 @@
+#![allow(clippy::ptr_arg, clippy::too_many_arguments)]
+
 use std::collections::{HashMap, HashSet};
 
 use kdl::{KdlDocument, KdlEntry, KdlNode, KdlValue};
@@ -11,6 +13,10 @@ use crate::types::{Modifier, NodeLocation};
 
 pub trait LocationProvider {
     fn location(&self, offset: usize) -> NodeLocation;
+
+    fn register_location(&self, _location: NodeLocation) -> Option<usize> {
+        None
+    }
 }
 
 impl LocationProvider for LineIndex {
@@ -22,6 +28,10 @@ impl LocationProvider for LineIndex {
 impl LocationProvider for Source {
     fn location(&self, offset: usize) -> NodeLocation {
         Source::location(self, offset)
+    }
+
+    fn register_location(&self, location: NodeLocation) -> Option<usize> {
+        Some(Source::register_location(self, location))
     }
 }
 
@@ -307,7 +317,7 @@ fn collect_fragments_in_nodes(
             let fragment_key = fragment_storage_key(&fragment);
             if let Some(existing) = fragments.get(&fragment_key) {
                 let mut message = format!("duplicate fragment name {:?}", fragment.name);
-                if let Some(loc) = format_location(existing.defined_at) {
+                if let Some(loc) = format_location(existing.defined_at.as_ref()) {
                     message.push_str(&format!(" (first defined at {loc})"));
                 }
                 return Err(fragment_error(message, Some(&node), location));
@@ -352,7 +362,7 @@ fn collect_fragments_in_nodes_with_map(
             let fragment_key = fragment_storage_key(&fragment);
             if let Some(existing) = fragments.get(&fragment_key) {
                 let mut message = format!("duplicate fragment name {:?}", fragment.name);
-                if let Some(loc) = format_location(existing.defined_at) {
+                if let Some(loc) = format_location(existing.defined_at.as_ref()) {
                     message.push_str(&format!(" (first defined at {loc})"));
                 }
                 return Err(fragment_error(message, Some(&node), location));
@@ -453,11 +463,9 @@ fn parse_definition(
     let mut patch_node = KdlNode::new(target_type.clone());
     let mut positional_seen = 0usize;
     for entry in node.entries() {
-        if entry.name().is_none() {
-            if positional_seen < 2 {
-                positional_seen += 1;
-                continue;
-            }
+        if entry.name().is_none() && positional_seen < 2 {
+            positional_seen += 1;
+            continue;
         }
         patch_node.entries_mut().push(entry.clone());
     }
@@ -543,7 +551,7 @@ fn select_fragment_patch<'a>(
     if matches.len() > 1 {
         let locations = matches
             .iter()
-            .filter_map(|patch| format_location(patch.defined_at))
+            .filter_map(|patch| format_location(patch.defined_at.as_ref()))
             .collect::<Vec<_>>();
         let mut message = format!(
             "duplicate fragment patch for {:?} with discriminator {:?}",
@@ -561,7 +569,7 @@ fn select_fragment_patch<'a>(
     if fallback.len() > 1 {
         let locations = fallback
             .iter()
-            .filter_map(|patch| format_location(patch.defined_at))
+            .filter_map(|patch| format_location(patch.defined_at.as_ref()))
             .collect::<Vec<_>>();
         let mut message = format!(
             "duplicate fragment patch for {:?} with no discriminator",
@@ -636,10 +644,10 @@ fn merge_nodes(
     prefer_existing: bool,
 ) -> Result<(), KdlConfigError> {
     let patch = strip_modifier(patch.clone());
-    if let Some(ty) = patch.ty() {
-        if !prefer_existing || target.ty().is_none() {
-            target.set_ty(ty.value().to_string());
-        }
+    if let Some(ty) = patch.ty()
+        && (!prefer_existing || target.ty().is_none())
+    {
+        target.set_ty(ty.value().to_string());
     }
 
     let mut pos = 0usize;
@@ -666,10 +674,7 @@ fn merge_nodes(
         return Ok(());
     }
 
-    let mut child_doc = target
-        .children_mut()
-        .take()
-        .unwrap_or_else(KdlDocument::new);
+    let mut child_doc = target.children_mut().take().unwrap_or_default();
     let mut insert_at = child_doc.nodes().len();
     let mut inserted = 0usize;
     merge_patch_children(
@@ -906,7 +911,7 @@ fn expand_node(
     stack: &mut Vec<String>,
 ) -> Result<(), KdlConfigError> {
     let parent_info = ParentInfo::from_node(node);
-    let mut child_doc = node.children_mut().take().unwrap_or_else(KdlDocument::new);
+    let mut child_doc = node.children_mut().take().unwrap_or_default();
     let nodes = child_doc.nodes_mut();
     expand_child_nodes(
         node,
@@ -1043,7 +1048,7 @@ fn expand_child_node_at_index(
                 "fragment {:?} is typed as {:?} but used under {:?}",
                 fragment.name, schema_type, expected_type
             );
-            if let Some(loc) = format_location(fragment.defined_at) {
+            if let Some(loc) = format_location(fragment.defined_at.as_ref()) {
                 message.push_str(&format!(" (defined at {loc})"));
             }
             return Err(fragment_error(message, Some(&nodes[idx]), location));
@@ -1054,7 +1059,7 @@ fn expand_child_node_at_index(
                 "fragment {:?} is implicitly typed as {:?} but used under {:?}",
                 fragment.name, inferred.schema_type, expected_type
             );
-            if let Some(loc) = format_location(inferred.first_use) {
+            if let Some(loc) = format_location(inferred.first_use.as_ref()) {
                 message.push_str(&format!(" (first used at {loc})"));
             }
             return Err(fragment_error(message, Some(&nodes[idx]), location));
@@ -1225,7 +1230,7 @@ fn expand_node_with_map(
     map: &mut FragmentMap,
 ) -> Result<(), KdlConfigError> {
     let parent_info = ParentInfo::from_node(node);
-    let mut child_doc = node.children_mut().take().unwrap_or_else(KdlDocument::new);
+    let mut child_doc = node.children_mut().take().unwrap_or_default();
     let nodes = child_doc.nodes_mut();
     expand_child_nodes_with_map(
         node,
@@ -1333,7 +1338,7 @@ fn expand_child_node_with_map_at_index(
                 "fragment {:?} is typed as {:?} but used under {:?}",
                 fragment.name, schema_type, expected_type
             );
-            if let Some(loc) = format_location(fragment.defined_at) {
+            if let Some(loc) = format_location(fragment.defined_at.as_ref()) {
                 message.push_str(&format!(" (defined at {loc})"));
             }
             return Err(fragment_error(message, Some(&nodes[idx]), location));
@@ -1344,7 +1349,7 @@ fn expand_child_node_with_map_at_index(
                 "fragment {:?} is implicitly typed as {:?} but used under {:?}",
                 fragment.name, inferred.schema_type, expected_type
             );
-            if let Some(loc) = format_location(inferred.first_use) {
+            if let Some(loc) = format_location(inferred.first_use.as_ref()) {
                 message.push_str(&format!(" (first used at {loc})"));
             }
             return Err(fragment_error(message, Some(&nodes[idx]), location));
@@ -1485,12 +1490,11 @@ fn expand_child_nodes_with_map(
 
 fn child_path(parent: Option<&NamePath>, nodes: &[KdlNode], index: usize) -> NamePath {
     let name = nodes[index].base_name();
-    let mut count = 0usize;
-    for i in 0..index {
-        if nodes[i].base_name() == name {
-            count += 1;
-        }
-    }
+    let count = nodes
+        .iter()
+        .take(index)
+        .filter(|node| node.base_name() == name)
+        .count();
     match parent {
         Some(parent) => parent.child(name, count),
         None => NamePath::root(name, count),
@@ -1515,10 +1519,9 @@ fn find_node<'a>(nodes: &'a [KdlNode], path: &NamePath) -> Option<&'a KdlNode> {
         let node = found?;
         current_node = Some(node);
         if seg_idx + 1 < path.0.len() {
-            if let Some(children) = node.children() {
+            {
+                let children = node.children()?;
                 current_nodes = children.nodes();
-            } else {
-                return None;
             }
         }
     }
@@ -1818,15 +1821,13 @@ pub(crate) fn apply_fragment_aware_updates(
                 }
             };
 
-            let mut offset = 0usize;
-            for placement in placements {
+            for (offset, placement) in placements.into_iter().enumerate() {
                 let mut node = placement.node.clone();
                 if let Some(updated_children) = updated_fragments.get(&placement.fragment_name) {
                     update_fragment_inserts(&mut node, updated_children);
                 }
                 let insert_at = (placement.index + offset).min(nodes.len());
                 nodes.insert(insert_at, node);
-                offset += 1;
             }
         }
     }
@@ -1962,11 +1963,9 @@ fn parse_from(
     let mut header_entries = Vec::new();
     let mut positional_seen = 0usize;
     for entry in node.entries() {
-        if entry.name().is_none() {
-            if positional_seen < 2 {
-                positional_seen += 1;
-                continue;
-            }
+        if entry.name().is_none() && positional_seen < 2 {
+            positional_seen += 1;
+            continue;
         }
         header_entries.push(entry.clone());
     }
@@ -2197,7 +2196,7 @@ fn diff_fragment_children(baseline: &[KdlNode], updated: &[KdlNode]) -> Vec<KdlN
 }
 
 fn update_fragment_inserts(node: &mut KdlNode, updated_inserts: &[KdlNode]) {
-    let existing_children = node.children_mut().take().unwrap_or_else(KdlDocument::new);
+    let existing_children = node.children_mut().take().unwrap_or_default();
     let mut new_children: Vec<KdlNode> = Vec::new();
     let mut inserts = updated_inserts.iter();
 
@@ -2244,7 +2243,7 @@ fn node_location(node: &KdlNode, location: Option<&dyn LocationProvider>) -> Opt
     location.map(|source| source.location(node.span().offset()))
 }
 
-fn format_location(location: Option<NodeLocation>) -> Option<String> {
+fn format_location(location: Option<&NodeLocation>) -> Option<String> {
     location.map(|loc| format!("line {}, column {}", loc.line, loc.column))
 }
 

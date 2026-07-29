@@ -1,7 +1,7 @@
 use std::fmt::Write;
 
-use crate::types::{Modifier, Node, Value};
-use kdl::{KdlIdentifier, KdlNode, KdlValue};
+use crate::types::{FieldOrder, Modifier, Node, Value};
+use kdl::{KdlEntry, KdlIdentifier, KdlNode, KdlValue};
 
 pub fn escape_string(s: &str) -> String {
     let mut result = String::with_capacity(s.len() + 2);
@@ -141,6 +141,7 @@ fn render_value_atom(value: &Value) -> String {
         Value::Int(n) => n.to_string(),
         Value::Float(f) => render_float(*f),
         Value::String(s) => render_string_atom(s),
+        Value::Identifier(s) => s.as_str().to_string(),
         Value::Path(p) => escape_string(&p.to_string_lossy()),
         Value::Array(arr) => arr
             .iter()
@@ -190,6 +191,7 @@ fn value_to_kdl_atom(value: &Value) -> KdlValue {
         Value::Int(n) => KdlValue::Integer(*n),
         Value::Float(f) => KdlValue::Float(*f),
         Value::String(s) => KdlValue::String(s.clone()),
+        Value::Identifier(s) => KdlValue::String(s.as_str().to_string()),
         Value::Path(p) => KdlValue::String(p.to_string_lossy().to_string()),
         Value::Array(_) => KdlValue::String(render_value_atom(value)),
     }
@@ -207,6 +209,28 @@ pub fn value_to_kdl_values(value: &Value) -> Vec<KdlValue> {
     match value {
         Value::Array(values) => values.iter().flat_map(value_to_kdl_values).collect(),
         _ => vec![value_to_kdl_atom(value)],
+    }
+}
+
+/// Convert a value to a KDL entry while retaining representation-specific
+/// intent such as [`Value::Identifier`]'s bare syntax.
+pub fn value_to_kdl_entry(value: &Value) -> KdlEntry {
+    let mut entry = KdlEntry::new(value_to_kdl(value));
+    apply_value_repr(&mut entry, value);
+    entry
+}
+
+pub(crate) fn apply_value_repr(entry: &mut KdlEntry, value: &Value) {
+    if let Value::Identifier(identifier) = value {
+        if let Some(format) = entry.format_mut() {
+            format.value_repr = identifier.as_str().to_string();
+        } else {
+            entry.set_format(kdl::KdlEntryFormat {
+                value_repr: identifier.as_str().to_string(),
+                leading: " ".to_string(),
+                ..Default::default()
+            });
+        }
     }
 }
 
@@ -232,6 +256,7 @@ fn render_modifier(modifier: Modifier) -> &'static str {
 pub struct NodeRenderer {
     name: String,
     modifier: Modifier,
+    field_order: FieldOrder,
     name_repr: Option<String>,
     positional: Vec<(usize, String)>,
     flags: Vec<String>,
@@ -254,11 +279,14 @@ impl NodeRenderer {
         self
     }
 
+    pub fn with_field_order(&mut self, field_order: FieldOrder) -> &mut Self {
+        self.field_order = field_order;
+        self
+    }
+
     pub fn positional(&mut self, index: usize, value: &Value) -> &mut Self {
-        let mut offset = 0usize;
-        for rendered in render_value_tokens(value) {
+        for (offset, rendered) in render_value_tokens(value).into_iter().enumerate() {
             self.positional.push((index + offset, rendered));
-            offset += 1;
         }
         self
     }
@@ -347,13 +375,19 @@ impl NodeRenderer {
             result.push_str(&value);
         }
 
-        for token in &self.flags {
+        let mut flags = self.flags.clone();
+        if self.field_order == FieldOrder::Lexicographical {
+            flags.sort();
+        }
+        for token in &flags {
             result.push(' ');
             result.push_str(token);
         }
 
         let mut keyed_tokens = self.keyed_tokens.clone();
-        keyed_tokens.sort_by(|(a, _), (b, _)| a.cmp(b));
+        if self.field_order != FieldOrder::Declaration {
+            keyed_tokens.sort_by(|(a, _), (b, _)| a.cmp(b));
+        }
         for (_, token) in &keyed_tokens {
             result.push(' ');
             result.push_str(token);
@@ -405,9 +439,7 @@ impl crate::KdlRender for Node {
             }
         }
 
-        let mut keyed: Vec<_> = self.attrs().iter().collect();
-        keyed.sort_by(|(a, _), (b, _)| a.cmp(b));
-        for (key, values) in keyed {
+        for (key, values) in self.ordered_attrs() {
             let rendered_key = render_key_with_repr(key, self.attr_repr(key));
             for value in values {
                 for rendered in render_value_tokens(value) {
@@ -468,6 +500,7 @@ pub fn render_node(node: &Node) -> String {
 
 pub fn render_node_with_config(node: &Node, config: &crate::ParseConfig) -> String {
     let mut renderer = NodeRenderer::new(node.name.clone(), node.modifier);
+    renderer.with_field_order(node.field_order());
     let legacy_reserved = legacy_fragment_keywords_active(config)
         && crate::fragments::is_fragment_directive_name(&node.name);
     let name_repr = if legacy_reserved {
@@ -497,7 +530,7 @@ pub fn render_node_with_config(node: &Node, config: &crate::ParseConfig) -> Stri
         }
     }
 
-    for (key, values) in node.attrs() {
+    for (key, values) in node.ordered_attrs() {
         let key_repr = node.attr_repr(key);
         for value in values {
             for rendered in render_value_tokens(value) {

@@ -43,7 +43,10 @@ impl SchemaRegistry {
     }
 }
 
-fn inline_schema_for_ref(registry: &SchemaRegistry, schema_ref: &SchemaRef) -> Option<KdlNodeSchema> {
+fn inline_schema_for_ref(
+    registry: &SchemaRegistry,
+    schema_ref: &SchemaRef,
+) -> Option<KdlNodeSchema> {
     match schema_ref {
         SchemaRef::Inline(schema) => Some(schema.clone()),
         SchemaRef::Ref(name) => registry.definitions.get(name).cloned(),
@@ -145,10 +148,9 @@ pub fn tagged_child_hoisted_prop(
             }
             merged
         }
-        SchemaRef::Ref(schema_name) => registry
-            .definitions
-            .get(schema_name)
-            .and_then(|schema| tagged_child_hoisted_prop(registry, &SchemaRef::Inline(schema.clone()), name)),
+        SchemaRef::Ref(schema_name) => registry.definitions.get(schema_name).and_then(|schema| {
+            tagged_child_hoisted_prop(registry, &SchemaRef::Inline(schema.clone()), name)
+        }),
         SchemaRef::Choice(choices) => {
             let mut merged: Option<SchemaProp> = None;
             for choice in choices {
@@ -219,6 +221,7 @@ pub fn fragment_node_schema_for_syntax(
 
 /// A reference to a schema, either inline or by name.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum SchemaRef {
     Ref(String),
     Inline(KdlNodeSchema),
@@ -314,7 +317,8 @@ impl KdlRender for Info {
 /// Describes the schema for a single KDL node.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct KdlNodeSchema {
-    pub name: Option<String>, // if strictly matching a specific name
+    /// The required node name, when the schema matches one specific name.
+    pub name: Option<String>,
     pub description: Option<String>,
     pub props: HashMap<String, SchemaProp>,
     pub values: Vec<SchemaValue>,
@@ -322,10 +326,10 @@ pub struct KdlNodeSchema {
     pub variants: Option<Vec<SchemaRef>>,
     pub type_annotation: Option<Box<TypeAnnotationSchema>>,
 
-    // For when this schema is just a wrapper around another type (e.g. typedef)
+    /// The referenced type when this schema is a transparent wrapper.
     pub ref_type: Option<String>,
 
-    // Schema metadata
+    /// Defaults inherited by schema members.
     pub defaults: SchemaDefaults,
     pub deny_unknown: Option<bool>,
     pub required: Option<bool>,
@@ -506,7 +510,7 @@ impl KdlRender for KdlNodeSchema {
         }
 
         // Values
-        for (_i, val) in self.values.iter().enumerate() {
+        for val in self.values.iter() {
             crate::write_indent(w, indent + 1)?;
             // If min/max count needed, we'd handle it. Usually implied 1.
             write!(w, "value")?;
@@ -989,8 +993,9 @@ impl Validation {
                 }
                 #[cfg(not(feature = "regex"))]
                 {
-                    // Without the `regex` feature, pattern is schema metadata only.
-                    let _ = pattern;
+                    return Err(format!(
+                        "pattern validation requires the `regex` feature (pattern: {pattern})"
+                    ));
                 }
             }
             Self::Ascii => {
@@ -998,10 +1003,8 @@ impl Validation {
                     return Err("value must be ASCII only".to_string());
                 }
             }
-            Self::Alphanumeric => {
-                if !value.chars().all(|c| c.is_alphanumeric()) {
-                    return Err("value must be alphanumeric only".to_string());
-                }
+            Self::Alphanumeric if !value.chars().all(|c| c.is_alphanumeric()) => {
+                return Err("value must be alphanumeric only".to_string());
             }
             _ => {} // Numeric validations don't apply to strings
         }
@@ -1010,7 +1013,7 @@ impl Validation {
 
     /// Validate a numeric value against this rule.
     pub fn validate_number(&self, value: f64) -> Result<(), String> {
-        // NaN fails all ordered comparisons silently — reject it early.
+        // Ordered comparisons with NaN are false, so reject it before applying bounds.
         if value.is_nan() {
             return Err("value is NaN".to_string());
         }
@@ -1061,10 +1064,8 @@ impl Validation {
                     return Err(format!("{} is not non-negative", value));
                 }
             }
-            Self::NonPositive => {
-                if value > 0.0 {
-                    return Err(format!("{} is not non-positive", value));
-                }
+            Self::NonPositive if value > 0.0 => {
+                return Err(format!("{} is not non-positive", value));
             }
             _ => {} // String/collection validations don't apply to numbers
         }
@@ -1079,10 +1080,8 @@ impl Validation {
                     return Err(format!("item count {} is less than minimum {}", count, min));
                 }
             }
-            Self::MaxItems(max) => {
-                if count > *max {
-                    return Err(format!("item count {} exceeds maximum {}", count, max));
-                }
+            Self::MaxItems(max) if count > *max => {
+                return Err(format!("item count {} exceeds maximum {}", count, max));
             }
             _ => {} // Other validations don't apply to counts
         }
@@ -1097,6 +1096,12 @@ impl Validation {
         other_field: &str,
         other_value: f64,
     ) -> Result<(), String> {
+        if !value.is_finite() || !other_value.is_finite() {
+            return Err(format!(
+                "cross-field comparison requires finite values (got {} and {})",
+                value, other_value
+            ));
+        }
         match self {
             Self::LessThan(_) => {
                 if value >= other_value {
@@ -1197,10 +1202,7 @@ pub fn parse_validation_dsl(input: &str) -> Result<Vec<Validation>, String> {
     let mut chars = input.chars().peekable();
 
     while chars.peek().is_some() {
-        while chars
-            .peek()
-            .map_or(false, |c| c.is_whitespace() || *c == ',')
-        {
+        while chars.peek().is_some_and(|c| c.is_whitespace() || *c == ',') {
             chars.next();
         }
         if chars.peek().is_none() {
@@ -1210,7 +1212,7 @@ pub fn parse_validation_dsl(input: &str) -> Result<Vec<Validation>, String> {
         let mut ident = String::new();
         while chars
             .peek()
-            .map_or(false, |c| c.is_alphanumeric() || *c == '_')
+            .is_some_and(|c| c.is_alphanumeric() || *c == '_')
         {
             ident.push(chars.next().unwrap());
         }
@@ -1226,7 +1228,7 @@ pub fn parse_validation_dsl(input: &str) -> Result<Vec<Validation>, String> {
             chars.next();
             let mut depth = 1;
             let mut args = String::new();
-            while let Some(c) = chars.next() {
+            for c in chars.by_ref() {
                 match c {
                     '(' => {
                         depth += 1;
@@ -1455,6 +1457,31 @@ impl KdlSchema for std::path::PathBuf {
     }
     fn register_definitions(_registry: &mut SchemaRegistry) {}
 }
+
+macro_rules! impl_integer_schema {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl KdlSchema for $ty {
+                fn schema_ref() -> SchemaRef {
+                    SchemaRef::Inline(KdlNodeSchema {
+                        values: vec![SchemaValue {
+                            ty: SchemaType::Integer,
+                            required: true,
+                            description: None,
+                            enum_values: None,
+                            validations: vec![],
+                        }],
+                        ..Default::default()
+                    })
+                }
+
+                fn register_definitions(_registry: &mut SchemaRegistry) {}
+            }
+        )+
+    };
+}
+
+impl_integer_schema!(i8, i16, isize, u8);
 
 impl KdlSchema for i64 {
     fn schema_ref() -> SchemaRef {

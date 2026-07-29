@@ -56,26 +56,9 @@ pub fn generate_schema_impl(input: &DeriveInput) -> syn::Result<TokenStream> {
                             return;
                         }
 
-                        // Insert placeholder to break cycles?
-                        // Actually, we can just recurse first or insert after.
-                        // Let's recurse first for dependencies, BUT we need to handle cycles.
-                        // For now, we assume users handle cycles via Refs or we just insert self first.
-                        // Let's insert a partial schema first?
-                        // No, KDL schema registry is simple. We can just insert at end.
-                        // But to prevent infinite recursion we need to check if we are already visiting.
-                        // Since this is static code gen, we can't easily have a "visiting" set passed down.
-                        // However, the registry HAS the definitions. So if we check existence first (which we did), we are good IF we insert BEFORE recursing?
-                        // But we need the fields to build our schema.
-                        // Hmmm.
-                        // If we construct schema first, we need field schemas.
-                        // Field schema_ref() is cheap (returns Ref or inline).
-                        // Field register_definitions() recurses.
-
-                        // So algorithm:
-                        // 1. Insert placeholder/incomplete schema for Self to stop recursion.
-                        // 2. Call register_definitions for all fields.
-                        // 3. Build full schema for Self.
-                        // 4. Update registry with full schema.
+                        // Register a placeholder before visiting field definitions so
+                        // recursive types terminate. Replace it with the complete schema
+                        // after all field definitions have been registered.
 
                         registry.definitions.insert(name.clone(), ::kdl_config::schema::KdlNodeSchema::default());
 
@@ -101,10 +84,10 @@ fn field_kind(field: &FieldInfo) -> SchemaFieldKind {
     if field.is_modifier {
         return SchemaFieldKind::Modifier;
     }
-    if let Some(collection) = field.collection.as_ref() {
-        if matches!(collection.mode, CollectionMode::Registry { .. }) {
-            return SchemaFieldKind::Registry;
-        }
+    if let Some(collection) = field.collection.as_ref()
+        && matches!(collection.mode, CollectionMode::Registry { .. })
+    {
+        return SchemaFieldKind::Registry;
     }
 
     let has_value = has_value_placement(&field.placement);
@@ -233,20 +216,14 @@ fn collect_schema_parts(fields: &[FieldInfo], struct_attrs: &StructAttrs) -> Sch
 
     let default_placement = struct_attrs
         .default_placement
-        .clone()
         .unwrap_or(DefaultPlacement::Exhaustive);
 
     let default_bool = struct_attrs
         .default_bool
-        .clone()
         .unwrap_or(BoolMode::PresenceAndValue);
-    let default_flag_style = struct_attrs
-        .default_flag_style
-        .clone()
-        .unwrap_or(FlagStyle::Both);
+    let default_flag_style = struct_attrs.default_flag_style.unwrap_or(FlagStyle::Both);
     let default_conflict = struct_attrs
         .default_conflict
-        .clone()
         .unwrap_or(ConflictPolicy::Error);
 
     let prop_insert = |type_expr: TokenStream,
@@ -557,18 +534,9 @@ fn collect_schema_parts(fields: &[FieldInfo], struct_attrs: &StructAttrs) -> Sch
             &mut child_inserts
         };
         let required = field.schema.resolved_required().unwrap_or(field.required);
-        let bool_mode = field
-            .bool_mode
-            .clone()
-            .unwrap_or_else(|| default_bool.clone());
-        let flag_style = field
-            .flag_style
-            .clone()
-            .unwrap_or_else(|| default_flag_style.clone());
-        let conflict = field
-            .conflict
-            .clone()
-            .unwrap_or_else(|| default_conflict.clone());
+        let bool_mode = field.bool_mode.unwrap_or(default_bool);
+        let flag_style = field.flag_style.unwrap_or(default_flag_style);
+        let conflict = field.conflict.unwrap_or(default_conflict);
 
         let bool_mode_expr = if field.is_bool {
             match bool_mode {
@@ -1120,19 +1088,10 @@ fn generate_schema_builder(
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct VariantAttrs {
     name: Option<String>,
     tag: Option<VariantTag>,
-}
-
-impl Default for VariantAttrs {
-    fn default() -> Self {
-        Self {
-            name: None,
-            tag: None,
-        }
-    }
 }
 
 fn parse_variant_attrs(attrs: &[Attribute]) -> syn::Result<VariantAttrs> {
@@ -1143,10 +1102,10 @@ fn parse_variant_attrs(attrs: &[Attribute]) -> syn::Result<VariantAttrs> {
         }
         attr.parse_nested_meta(|meta| apply_variant_meta(meta, &mut result))?;
     }
-    if result.name.is_none() {
-        if let Some(rename) = serde_rename_from_attrs(attrs)? {
-            result.name = Some(rename);
-        }
+    if result.name.is_none()
+        && let Some(rename) = serde_rename_from_attrs(attrs)?
+    {
+        result.name = Some(rename);
     }
     Ok(result)
 }

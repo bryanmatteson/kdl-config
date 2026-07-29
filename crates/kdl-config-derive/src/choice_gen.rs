@@ -18,7 +18,7 @@ struct ChoiceVariantAttrs {
 }
 
 enum VariantKind {
-    Newtype(syn::Type),
+    Newtype(Box<syn::Type>),
     Unit,
 }
 
@@ -58,7 +58,7 @@ pub fn generate_kdl_choice_impl(
 
         let kind = match &variant.fields {
             Fields::Unnamed(fields) if fields.unnamed.len() == 1 => {
-                VariantKind::Newtype(fields.unnamed.first().unwrap().ty.clone())
+                VariantKind::Newtype(Box::new(fields.unnamed.first().unwrap().ty.clone()))
             }
             Fields::Unit => VariantKind::Unit,
             _ => {
@@ -312,10 +312,10 @@ fn parse_choice_enum_attrs(attrs: &[Attribute]) -> syn::Result<ChoiceEnumAttrs> 
         attr.parse_nested_meta(|meta| apply_choice_enum_meta(meta, &mut result))?;
     }
 
-    if !result.rename_all_explicit {
-        if let Some(rename_all) = serde_rename_all_from_attrs(attrs)? {
-            result.rename_all = rename_all;
-        }
+    if !result.rename_all_explicit
+        && let Some(rename_all) = serde_rename_all_from_attrs(attrs)?
+    {
+        result.rename_all = rename_all;
     }
 
     Ok(result)
@@ -390,10 +390,10 @@ fn parse_choice_variant_attrs(attrs: &[Attribute]) -> syn::Result<ChoiceVariantA
         attr.parse_nested_meta(|meta| apply_choice_variant_meta(meta, &mut result))?;
     }
 
-    if result.name.is_none() {
-        if let Some(rename) = serde_rename_from_attrs(attrs)? {
-            result.name = Some(rename);
-        }
+    if result.name.is_none()
+        && let Some(rename) = serde_rename_from_attrs(attrs)?
+    {
+        result.name = Some(rename);
     }
 
     Ok(result)

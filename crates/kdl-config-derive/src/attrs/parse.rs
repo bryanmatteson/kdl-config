@@ -7,7 +7,22 @@ use syn::{Attribute, Field};
 
 use super::container::StructAttrs;
 use super::field::{FieldAttrs, RawFieldAttrs};
-use super::types::{InjectOpt, RenameStrategy, SelectOpts, SelectSpec, SelectorAst};
+use super::types::{FieldOrder, InjectOpt, RenameStrategy, SelectOpts, SelectSpec, SelectorAst};
+
+fn expect_string_expr(value: syn::Expr, label: &str) -> syn::Result<syn::LitStr> {
+    if let syn::Expr::Lit(syn::ExprLit {
+        lit: syn::Lit::Str(value),
+        ..
+    }) = value
+    {
+        Ok(value)
+    } else {
+        Err(syn::Error::new_spanned(
+            value,
+            format!("{label} requires a string literal"),
+        ))
+    }
+}
 
 /// Parse struct-level attributes from `#[kdl(...)]`.
 pub fn parse_struct_attrs(attrs: &[Attribute]) -> syn::Result<StructAttrs> {
@@ -26,18 +41,19 @@ pub fn parse_struct_attrs(attrs: &[Attribute]) -> syn::Result<StructAttrs> {
     }
 
     // Apply serde rename_all as fallback
-    if result.rename_all == super::types::RenameStrategy::None {
-        if let Some(strategy) = serde_rename_all {
-            result.rename_all = strategy;
-        }
+    if result.rename_all == super::types::RenameStrategy::None
+        && let Some(strategy) = serde_rename_all
+    {
+        result.rename_all = strategy;
     }
 
     // Apply serde rename as fallback for node name
-    if result.node_name_default && result.node_name.is_none() {
-        if let Some(rename) = serde_rename {
-            result.node_name = Some(rename);
-            result.node_name_default = false;
-        }
+    if result.node_name_default
+        && result.node_name.is_none()
+        && let Some(rename) = serde_rename
+    {
+        result.node_name = Some(rename);
+        result.node_name_default = false;
     }
 
     Ok(result)
@@ -48,7 +64,7 @@ fn parse_struct_meta(
     meta: &syn::meta::ParseNestedMeta,
     result: &mut StructAttrs,
 ) -> syn::Result<()> {
-    use syn::{Expr, ExprLit, Lit};
+    use syn::Expr;
 
     let ident = meta.path.get_ident().map(|i| i.to_string());
 
@@ -56,109 +72,103 @@ fn parse_struct_meta(
         Some("node") => {
             if meta.input.peek(syn::Token![=]) {
                 let value: Expr = meta.value()?.parse()?;
-                if let Expr::Lit(ExprLit {
-                    lit: Lit::Str(s), ..
-                }) = value
-                {
-                    result.node_name = Some(s.value());
-                    result.node_name_default = false;
-                }
+                let value = expect_string_expr(value, "node")?;
+                result.node_name = Some(value.value());
+                result.node_name_default = false;
             } else if !meta.input.is_empty() && !meta.input.peek(syn::Token![,]) {
-                // node(...) - ignore nested for now
-                meta.parse_nested_meta(|_| Ok(()))?;
+                return Err(syn::Error::new(
+                    meta.path.span(),
+                    "node accepts only a bare flag or `node = \"name\"`",
+                ));
             } else {
-                // bare `node` - does NOT use type name for validation
-                // This is different from not specifying `node` at all
+                // A bare `node` selects node-shaped code generation without
+                // constraining the external node name.
                 result.node_name_default = false;
             }
         }
         Some("rename_all") => {
             let value: Expr = meta.value()?.parse()?;
-            if let Expr::Lit(ExprLit {
-                lit: Lit::Str(s), ..
-            }) = value
-            {
-                match parse_rename_strategy(&s.value()) {
-                    Some(strategy) => {
-                        result.rename_all = strategy;
-                        result.rename_all_explicit = true;
-                    }
-                    None => {
-                        return Err(syn::Error::new_spanned(
-                            s,
-                            "invalid rename_all value, expected one of: kebab-case, snake_case, lowercase, UPPERCASE, none",
-                        ));
-                    }
+            let value = expect_string_expr(value, "rename_all")?;
+            match parse_rename_strategy(&value.value()) {
+                Some(strategy) => {
+                    result.rename_all = strategy;
+                    result.rename_all_explicit = true;
+                }
+                None => {
+                    return Err(syn::Error::new_spanned(
+                        value,
+                        "invalid rename_all value, expected one of: kebab-case, snake_case, lowercase, UPPERCASE, none",
+                    ));
                 }
             }
         }
+        Some("sort") => {
+            let value: Expr = meta.value()?.parse()?;
+            let value = expect_string_expr(value, "sort")?;
+            result.field_order = match value.value().as_str() {
+                "canonical" => FieldOrder::Canonical,
+                "declaration" => FieldOrder::Declaration,
+                "lexicographical" => FieldOrder::Lexicographical,
+                _ => {
+                    return Err(syn::Error::new_spanned(
+                        value,
+                        "invalid sort value, expected one of: canonical, declaration, lexicographical",
+                    ));
+                }
+            };
+            result.field_order_explicit = true;
+        }
         Some("default_placement") => {
             let value: Expr = meta.value()?.parse()?;
-            if let Expr::Lit(ExprLit {
-                lit: Lit::Str(s), ..
-            }) = value
-            {
-                result.default_placement = match parse_default_placement(&s.value()) {
-                    Some(placement) => Some(placement),
-                    None => {
-                        return Err(syn::Error::new_spanned(
-                            s,
-                            "invalid default_placement, expected one of: exhaustive, attr, value, child",
-                        ));
-                    }
-                };
-            }
+            let value = expect_string_expr(value, "default_placement")?;
+            result.default_placement = match parse_default_placement(&value.value()) {
+                Some(placement) => Some(placement),
+                None => {
+                    return Err(syn::Error::new_spanned(
+                        value,
+                        "invalid default_placement, expected one of: exhaustive, attr, value, child",
+                    ));
+                }
+            };
         }
         Some("default_bool") => {
             let value: Expr = meta.value()?.parse()?;
-            if let Expr::Lit(ExprLit {
-                lit: Lit::Str(s), ..
-            }) = value
-            {
-                result.default_bool = match parse_bool_mode(&s.value()) {
-                    Some(mode) => Some(mode),
-                    None => {
-                        return Err(syn::Error::new_spanned(
-                            s,
-                            "invalid default_bool, expected one of: presence+value, value-only, presence-only",
-                        ));
-                    }
-                };
-            }
+            let value = expect_string_expr(value, "default_bool")?;
+            result.default_bool = match parse_bool_mode(&value.value()) {
+                Some(mode) => Some(mode),
+                None => {
+                    return Err(syn::Error::new_spanned(
+                        value,
+                        "invalid default_bool, expected one of: presence+value, value-only, presence-only",
+                    ));
+                }
+            };
         }
         Some("default_flag_style") => {
             let value: Expr = meta.value()?.parse()?;
-            if let Expr::Lit(ExprLit {
-                lit: Lit::Str(s), ..
-            }) = value
-            {
-                result.default_flag_style = match parse_flag_style(&s.value()) {
-                    Some(style) => Some(style),
-                    None => {
-                        return Err(syn::Error::new_spanned(
-                            s,
-                            "invalid default_flag_style, expected one of: both, value|no, with|without",
-                        ));
-                    }
-                };
-            }
+            let value = expect_string_expr(value, "default_flag_style")?;
+            result.default_flag_style = match parse_flag_style(&value.value()) {
+                Some(style) => Some(style),
+                None => {
+                    return Err(syn::Error::new_spanned(
+                        value,
+                        "invalid default_flag_style, expected one of: both, value|no, with|without",
+                    ));
+                }
+            };
         }
         Some("default_conflict") => {
             let value: Expr = meta.value()?.parse()?;
-            if let Expr::Lit(ExprLit {
-                lit: Lit::Str(s), ..
-            }) = value
-            {
-                result.default_conflict = match parse_conflict_policy(&s.value()) {
-                    Some(policy) => Some(policy),
-                    None => {
-                        return Err(syn::Error::new_spanned(
-                            s,
-                            "invalid default_conflict, expected one of: error, first, last, append",
-                        ));
-                    }
-                };
-            }
+            let value = expect_string_expr(value, "default_conflict")?;
+            result.default_conflict = match parse_conflict_policy(&value.value()) {
+                Some(policy) => Some(policy),
+                None => {
+                    return Err(syn::Error::new_spanned(
+                        value,
+                        "invalid default_conflict, expected one of: error, first, last, append",
+                    ));
+                }
+            };
         }
         Some("skip_serialize_none") => {
             result.skip_serialize_none = Some(if meta.input.peek(syn::Token![=]) {
@@ -235,43 +245,45 @@ fn parse_struct_meta(
         Some("validate") => {
             if meta.input.peek(syn::Token![=]) {
                 let value: Expr = meta.value()?.parse()?;
-                if let Expr::Lit(ExprLit {
-                    lit: Lit::Str(s), ..
-                }) = value
-                {
-                    let rules = parse_validation_dsl_str(&s.value(), s.span())?;
-                    result.validations.extend(rules);
-                }
+                let value = expect_string_expr(value, "validate")?;
+                let rules = parse_validation_dsl_str(&value.value(), value.span())?;
+                result.validations.extend(rules);
             } else if !meta.input.is_empty() && !meta.input.peek(syn::Token![,]) {
                 meta.parse_nested_meta(|nested| {
                     let rule = parse_validation_rule_meta(&nested)?;
                     result.validations.push(rule);
                     Ok(())
                 })?;
+            } else {
+                return Err(syn::Error::new(
+                    meta.path.span(),
+                    "validate requires a string DSL or nested validation rules",
+                ));
             }
         }
         Some("post_decode") => {
             if meta.input.peek(syn::Token![=]) {
                 let value: Expr = meta.value()?.parse()?;
-                if let Expr::Lit(ExprLit {
-                    lit: Lit::Str(s), ..
-                }) = value
-                {
-                    result.post_decode = Some(s.value());
-                }
+                let value = expect_string_expr(value, "post_decode")?;
+                result.post_decode = Some(value.value());
             } else if !meta.input.is_empty() && !meta.input.peek(syn::Token![,]) {
                 meta.parse_nested_meta(|nested| {
-                    if nested.path.is_ident("func") {
-                        let value: Expr = nested.value()?.parse()?;
-                        if let Expr::Lit(ExprLit {
-                            lit: Lit::Str(s), ..
-                        }) = value
-                        {
-                            result.post_decode = Some(s.value());
-                        }
+                    if !nested.path.is_ident("func") {
+                        return Err(syn::Error::new_spanned(
+                            &nested.path,
+                            "unknown post_decode option; expected `func`",
+                        ));
                     }
+                    let value: Expr = nested.value()?.parse()?;
+                    let value = expect_string_expr(value, "post_decode func")?;
+                    result.post_decode = Some(value.value());
                     Ok(())
                 })?;
+            } else {
+                return Err(syn::Error::new(
+                    meta.path.span(),
+                    "post_decode requires `= \"path\"` or `(func = \"path\")`",
+                ));
             }
         }
         Some("schema") => {
@@ -292,7 +304,18 @@ fn parse_struct_meta(
                 }
             }
         }
-        _ => {}
+        Some(name) => {
+            return Err(syn::Error::new_spanned(
+                &meta.path,
+                format!("unknown kdl attribute: `{name}`"),
+            ));
+        }
+        None => {
+            return Err(syn::Error::new_spanned(
+                &meta.path,
+                "expected identifier for kdl attribute",
+            ));
+        }
     }
 
     Ok(())
@@ -303,28 +326,20 @@ fn parse_struct_schema_meta(
     meta: &syn::meta::ParseNestedMeta,
     schema: &mut super::container::StructSchemaOverride,
 ) -> syn::Result<()> {
-    use syn::{Expr, ExprLit, Lit};
+    use syn::Expr;
 
     let ident = meta.path.get_ident().map(|i| i.to_string());
 
     match ident.as_deref() {
         Some("name") | Some("rename") => {
             let value: Expr = meta.value()?.parse()?;
-            if let Expr::Lit(ExprLit {
-                lit: Lit::Str(s), ..
-            }) = value
-            {
-                schema.name = Some(s.value());
-            }
+            let value = expect_string_expr(value, "schema name")?;
+            schema.name = Some(value.value());
         }
         Some("description") | Some("desc") => {
             let value: Expr = meta.value()?.parse()?;
-            if let Expr::Lit(ExprLit {
-                lit: Lit::Str(s), ..
-            }) = value
-            {
-                schema.description = Some(s.value());
-            }
+            let value = expect_string_expr(value, "schema description")?;
+            schema.description = Some(value.value());
         }
         Some("deny_unknown") => {
             schema.deny_unknown = Some(if meta.input.peek(syn::Token![=]) {
@@ -345,22 +360,34 @@ fn parse_struct_schema_meta(
         Some("validate") => {
             if meta.input.peek(syn::Token![=]) {
                 let value: Expr = meta.value()?.parse()?;
-                if let Expr::Lit(ExprLit {
-                    lit: Lit::Str(s), ..
-                }) = value
-                {
-                    let rules = parse_validation_dsl_str(&s.value(), s.span())?;
-                    schema.validations.extend(rules);
-                }
+                let value = expect_string_expr(value, "schema validate")?;
+                let rules = parse_validation_dsl_str(&value.value(), value.span())?;
+                schema.validations.extend(rules);
             } else if !meta.input.is_empty() && !meta.input.peek(syn::Token![,]) {
                 meta.parse_nested_meta(|nested| {
                     let rule = parse_validation_rule_meta(&nested)?;
                     schema.validations.push(rule);
                     Ok(())
                 })?;
+            } else {
+                return Err(syn::Error::new(
+                    meta.path.span(),
+                    "schema validate requires rules",
+                ));
             }
         }
-        _ => {}
+        Some(name) => {
+            return Err(syn::Error::new_spanned(
+                &meta.path,
+                format!("unknown struct schema attribute: `{name}`"),
+            ));
+        }
+        None => {
+            return Err(syn::Error::new_spanned(
+                &meta.path,
+                "expected identifier for struct schema attribute",
+            ));
+        }
     }
 
     Ok(())
@@ -397,7 +424,7 @@ pub fn parse_field_attrs(field: &Field) -> syn::Result<Option<FieldAttrs>> {
         .ident
         .as_ref()
         .map(|i| i.span())
-        .unwrap_or_else(|| proc_macro2::Span::call_site());
+        .unwrap_or_else(proc_macro2::Span::call_site);
 
     for attr in &field.attrs {
         if !attr.path().is_ident("kdl") {
@@ -477,24 +504,16 @@ fn parse_field_meta(meta: &syn::meta::ParseNestedMeta, raw: &mut RawFieldAttrs) 
         Some("flag") => {
             if meta.input.peek(syn::Token![=]) {
                 let value: Expr = meta.value()?.parse()?;
-                if let Expr::Lit(ExprLit {
-                    lit: Lit::Str(s), ..
-                }) = value
-                {
-                    raw.flag = Some(super::field::FlagAttr(Some(s.value())));
-                }
+                let value = expect_string_expr(value, "flag")?;
+                raw.flag = Some(super::field::FlagAttr(Some(value.value())));
             } else {
                 raw.flag = Some(super::field::FlagAttr(None));
             }
         }
         Some("neg_flag") => {
             let value: Expr = meta.value()?.parse()?;
-            if let Expr::Lit(ExprLit {
-                lit: Lit::Str(s), ..
-            }) = value
-            {
-                raw.neg_flag = Some(s.value());
-            }
+            let value = expect_string_expr(value, "neg_flag")?;
+            raw.neg_flag = Some(value.value());
         }
         Some("value") => raw.value = true,
         Some("child") => raw.child = true,
@@ -526,12 +545,8 @@ fn parse_field_meta(meta: &syn::meta::ParseNestedMeta, raw: &mut RawFieldAttrs) 
         }
         Some("container") => {
             let value: Expr = meta.value()?.parse()?;
-            if let Expr::Lit(ExprLit {
-                lit: Lit::Str(s), ..
-            }) = value
-            {
-                raw.container = Some(s.value());
-            }
+            let value = expect_string_expr(value, "container")?;
+            raw.container = Some(value.value());
         }
         Some("tag_attr") => {
             let value: Expr = meta.value()?.parse()?;
@@ -554,22 +569,17 @@ fn parse_field_meta(meta: &syn::meta::ParseNestedMeta, raw: &mut RawFieldAttrs) 
         }
         Some("path") => {
             let value: Expr = meta.value()?.parse()?;
-            if let Expr::Lit(ExprLit {
-                lit: Lit::Str(s), ..
-            }) = value
-            {
-                raw.path = Some(super::field::FieldPath::parse(&s.value(), s.span())?);
-            }
+            let value = expect_string_expr(value, "path")?;
+            raw.path = Some(super::field::FieldPath::parse(
+                &value.value(),
+                value.span(),
+            )?);
         }
         Some("children_map") => raw.children_map = true,
         Some("map_node") => {
             let value: Expr = meta.value()?.parse()?;
-            if let Expr::Lit(ExprLit {
-                lit: Lit::Str(s), ..
-            }) = value
-            {
-                raw.map_node = Some(s.value());
-            }
+            let value = expect_string_expr(value, "map_node")?;
+            raw.map_node = Some(value.value());
         }
         Some("flatten") => {
             raw.flatten = Some(if meta.input.peek(syn::Token![=]) {
@@ -631,25 +641,22 @@ fn parse_field_meta(meta: &syn::meta::ParseNestedMeta, raw: &mut RawFieldAttrs) 
             }) = value
             {
                 raw.key_arg = Some(i.base10_parse()?);
+            } else {
+                return Err(syn::Error::new_spanned(
+                    value,
+                    "key_arg requires an integer literal",
+                ));
             }
         }
         Some("key_attr") => {
             let value: Expr = meta.value()?.parse()?;
-            if let Expr::Lit(ExprLit {
-                lit: Lit::Str(s), ..
-            }) = value
-            {
-                raw.key_attr = Some(s.value());
-            }
+            let value = expect_string_expr(value, "key_attr")?;
+            raw.key_attr = Some(value.value());
         }
         Some("key_fn") => {
             let value: Expr = meta.value()?.parse()?;
-            if let Expr::Lit(ExprLit {
-                lit: Lit::Str(s), ..
-            }) = value
-            {
-                raw.key_fn = Some(s.value());
-            }
+            let value = expect_string_expr(value, "key_fn")?;
+            raw.key_fn = Some(value.value());
         }
 
         // Defaults
@@ -672,12 +679,8 @@ fn parse_field_meta(meta: &syn::meta::ParseNestedMeta, raw: &mut RawFieldAttrs) 
         }
         Some("default_fn") => {
             let value: Expr = meta.value()?.parse()?;
-            if let Expr::Lit(ExprLit {
-                lit: Lit::Str(s), ..
-            }) = value
-            {
-                raw.default_fn = Some(s.value());
-            }
+            let value = expect_string_expr(value, "default_fn")?;
+            raw.default_fn = Some(value.value());
         }
 
         // Skip
@@ -693,85 +696,70 @@ fn parse_field_meta(meta: &syn::meta::ParseNestedMeta, raw: &mut RawFieldAttrs) 
         Some("skip_serializing_if") => {
             if meta.input.peek(syn::Token![=]) {
                 let value: Expr = meta.value()?.parse()?;
-                if let Expr::Lit(ExprLit {
-                    lit: Lit::Str(s), ..
-                }) = value
-                {
-                    raw.skip_serializing_if = Some(s.value());
-                }
+                let value = expect_string_expr(value, "skip_serializing_if")?;
+                raw.skip_serializing_if = Some(value.value());
+            } else {
+                return Err(syn::Error::new(
+                    meta.path.span(),
+                    "skip_serializing_if requires a string function path",
+                ));
             }
         }
 
         // Mode overrides
         Some("bool") => {
             let value: Expr = meta.value()?.parse()?;
-            if let Expr::Lit(ExprLit {
-                lit: Lit::Str(s), ..
-            }) = value
-            {
-                raw.bool_mode = match parse_bool_mode(&s.value()) {
-                    Some(mode) => Some(mode),
-                    None => {
-                        return Err(syn::Error::new_spanned(
-                            s,
-                            "invalid bool mode, expected one of: presence+value, value-only, presence-only",
-                        ));
-                    }
-                };
-            }
+            let value = expect_string_expr(value, "bool")?;
+            raw.bool_mode = match parse_bool_mode(&value.value()) {
+                Some(mode) => Some(mode),
+                None => {
+                    return Err(syn::Error::new_spanned(
+                        value,
+                        "invalid bool mode, expected one of: presence+value, value-only, presence-only",
+                    ));
+                }
+            };
         }
         Some("flag_style") => {
             let value: Expr = meta.value()?.parse()?;
-            if let Expr::Lit(ExprLit {
-                lit: Lit::Str(s), ..
-            }) = value
-            {
-                raw.flag_style = match parse_flag_style(&s.value()) {
-                    Some(style) => Some(style),
-                    None => {
-                        return Err(syn::Error::new_spanned(
-                            s,
-                            "invalid flag_style, expected one of: both, value|no, with|without",
-                        ));
-                    }
-                };
-            }
+            let value = expect_string_expr(value, "flag_style")?;
+            raw.flag_style = match parse_flag_style(&value.value()) {
+                Some(style) => Some(style),
+                None => {
+                    return Err(syn::Error::new_spanned(
+                        value,
+                        "invalid flag_style, expected one of: both, value|no, with|without",
+                    ));
+                }
+            };
         }
         Some("conflict") => {
             let value: Expr = meta.value()?.parse()?;
-            if let Expr::Lit(ExprLit {
-                lit: Lit::Str(s), ..
-            }) = value
-            {
-                raw.conflict = match parse_conflict_policy(&s.value()) {
-                    Some(policy) => Some(policy),
-                    None => {
-                        return Err(syn::Error::new_spanned(
-                            s,
-                            "invalid conflict policy, expected one of: error, first, last, append",
-                        ));
-                    }
-                };
-            }
+            let value = expect_string_expr(value, "conflict")?;
+            raw.conflict = match parse_conflict_policy(&value.value()) {
+                Some(policy) => Some(policy),
+                None => {
+                    return Err(syn::Error::new_spanned(
+                        value,
+                        "invalid conflict policy, expected one of: error, first, last, append",
+                    ));
+                }
+            };
         }
         Some("render") => {
             let value: Expr = meta.value()?.parse()?;
-            if let Expr::Lit(ExprLit {
-                lit: Lit::Str(s), ..
-            }) = value
-            {
-                let val = s.value();
-                match parse_render_placement(&val) {
-                    Some(placement) => raw.render = Some(placement),
-                    None => {
-                        return Err(syn::Error::new_spanned(
-                            s,
-                            format!(
-                                "invalid render placement \"{}\", expected one of: attr, value, child, children, registry",
-                                val
-                            ),
-                        ));
-                    }
+            let value = expect_string_expr(value, "render")?;
+            let rendered = value.value();
+            match parse_render_placement(&rendered) {
+                Some(placement) => raw.render = Some(placement),
+                None => {
+                    return Err(syn::Error::new_spanned(
+                        value,
+                        format!(
+                            "invalid render placement \"{}\", expected one of: attr, value, child, children, registry",
+                            rendered
+                        ),
+                    ));
                 }
             }
         }
@@ -821,13 +809,9 @@ fn parse_field_meta(meta: &syn::meta::ParseNestedMeta, raw: &mut RawFieldAttrs) 
             if meta.input.peek(syn::Token![=]) {
                 // String DSL: #[kdl(validate = "range(1, 65535) non_empty")]
                 let value: Expr = meta.value()?.parse()?;
-                if let Expr::Lit(ExprLit {
-                    lit: Lit::Str(s), ..
-                }) = value
-                {
-                    let rules = parse_validation_dsl_str(&s.value(), s.span())?;
-                    raw.validations.extend(rules);
-                }
+                let value = expect_string_expr(value, "validate")?;
+                let rules = parse_validation_dsl_str(&value.value(), value.span())?;
+                raw.validations.extend(rules);
             } else if !meta.input.is_empty() && !meta.input.peek(syn::Token![,]) {
                 // Nested meta: #[kdl(validate(range(1, 65535), non_empty))]
                 meta.parse_nested_meta(|nested| {
@@ -835,6 +819,11 @@ fn parse_field_meta(meta: &syn::meta::ParseNestedMeta, raw: &mut RawFieldAttrs) 
                     raw.validations.push(rule);
                     Ok(())
                 })?;
+            } else {
+                return Err(syn::Error::new(
+                    meta.path.span(),
+                    "validate requires a string DSL or nested validation rules",
+                ));
             }
         }
 
@@ -857,15 +846,25 @@ fn parse_field_meta(meta: &syn::meta::ParseNestedMeta, raw: &mut RawFieldAttrs) 
         Some("merge") => {
             if meta.input.peek(syn::Token![=]) {
                 let value: Expr = meta.value()?.parse()?;
-                if let Expr::Lit(ExprLit {
-                    lit: Lit::Str(s), ..
-                }) = value
-                {
-                    raw.merge = Some(s.value());
-                }
+                let value = expect_string_expr(value, "merge")?;
+                raw.merge = Some(value.value());
             } else if !meta.input.is_empty() && !meta.input.peek(syn::Token![,]) {
-                // merge(func = "...") / merge(mode = "...") — consume.
-                meta.parse_nested_meta(|_| Ok(()))?;
+                meta.parse_nested_meta(|nested| {
+                    if !nested.path.is_ident("func") && !nested.path.is_ident("mode") {
+                        return Err(syn::Error::new_spanned(
+                            &nested.path,
+                            "unknown merge option; expected `func` or `mode`",
+                        ));
+                    }
+                    let value: Expr = nested.value()?.parse()?;
+                    let _ = expect_string_expr(value, "merge option")?;
+                    Ok(())
+                })?;
+            } else {
+                return Err(syn::Error::new(
+                    meta.path.span(),
+                    "merge requires a string mode or nested options",
+                ));
             }
         }
         Some("partial") => {
@@ -965,7 +964,7 @@ fn parse_schema_meta(
     meta: &syn::meta::ParseNestedMeta,
     schema: &mut super::field::FieldSchemaOverride,
 ) -> syn::Result<()> {
-    use syn::{Expr, ExprLit, Lit};
+    use syn::Expr;
 
     let ident = meta.path.get_ident().map(|i| i.to_string());
 
@@ -973,29 +972,21 @@ fn parse_schema_meta(
         Some("skip") => schema.skip = true,
         Some("name") | Some("rename") => {
             let value: Expr = meta.value()?.parse()?;
-            if let Expr::Lit(ExprLit {
-                lit: Lit::Str(s), ..
-            }) = value
-            {
-                schema.name = Some(s.value());
-            }
+            let value = expect_string_expr(value, "schema name")?;
+            schema.name = Some(value.value());
         }
         Some("kind") => {
             let value: Expr = meta.value()?.parse()?;
-            if let Expr::Lit(ExprLit {
-                lit: Lit::Str(s), ..
-            }) = value
-            {
-                schema.kind = match parse_schema_type(&s.value()) {
-                    Some(kind) => Some(kind),
-                    None => {
-                        return Err(syn::Error::new_spanned(
-                            s,
-                            "invalid schema kind, expected one of: string, integer, int, float, number, boolean, bool, null",
-                        ));
-                    }
-                };
-            }
+            let value = expect_string_expr(value, "schema kind")?;
+            schema.kind = match parse_schema_type(&value.value()) {
+                Some(kind) => Some(kind),
+                None => {
+                    return Err(syn::Error::new_spanned(
+                        value,
+                        "invalid schema kind, expected one of: string, integer, int, float, number, boolean, bool, null",
+                    ));
+                }
+            };
         }
         Some("required") => {
             schema.required = Some(if meta.input.peek(syn::Token![=]) {
@@ -1015,32 +1006,40 @@ fn parse_schema_meta(
         }
         Some("description") | Some("desc") => {
             let value: Expr = meta.value()?.parse()?;
-            if let Expr::Lit(ExprLit {
-                lit: Lit::Str(s), ..
-            }) = value
-            {
-                schema.description = Some(s.value());
-            }
+            let value = expect_string_expr(value, "schema description")?;
+            schema.description = Some(value.value());
         }
         Some("validate") => {
             if meta.input.peek(syn::Token![=]) {
                 let value: Expr = meta.value()?.parse()?;
-                if let Expr::Lit(ExprLit {
-                    lit: Lit::Str(s), ..
-                }) = value
-                {
-                    let rules = parse_validation_dsl_str(&s.value(), s.span())?;
-                    schema.validations.extend(rules);
-                }
+                let value = expect_string_expr(value, "schema validate")?;
+                let rules = parse_validation_dsl_str(&value.value(), value.span())?;
+                schema.validations.extend(rules);
             } else if !meta.input.is_empty() && !meta.input.peek(syn::Token![,]) {
                 meta.parse_nested_meta(|nested| {
                     let rule = parse_validation_rule_meta(&nested)?;
                     schema.validations.push(rule);
                     Ok(())
                 })?;
+            } else {
+                return Err(syn::Error::new(
+                    meta.path.span(),
+                    "schema validate requires rules",
+                ));
             }
         }
-        _ => {}
+        Some(name) => {
+            return Err(syn::Error::new_spanned(
+                &meta.path,
+                format!("unknown field schema attribute: `{name}`"),
+            ));
+        }
+        None => {
+            return Err(syn::Error::new_spanned(
+                &meta.path,
+                "expected identifier for field schema attribute",
+            ));
+        }
     }
 
     Ok(())
@@ -1633,7 +1632,7 @@ fn parse_selector_expr(expr: &syn::Expr) -> syn::Result<SelectorAst> {
                     }
                     let mut selectors = Vec::new();
                     for arg in args {
-                        match parse_selector_expr(&arg)? {
+                        match parse_selector_expr(arg)? {
                             SelectorAst::Any(nested) => selectors.extend(nested),
                             other => selectors.push(other),
                         }
@@ -1762,10 +1761,7 @@ fn parse_validation_dsl_str(
     let mut chars = input.chars().peekable();
 
     while chars.peek().is_some() {
-        while chars
-            .peek()
-            .map_or(false, |c| c.is_whitespace() || *c == ',')
-        {
+        while chars.peek().is_some_and(|c| c.is_whitespace() || *c == ',') {
             chars.next();
         }
         if chars.peek().is_none() {
@@ -1775,7 +1771,7 @@ fn parse_validation_dsl_str(
         let mut ident = String::new();
         while chars
             .peek()
-            .map_or(false, |c| c.is_alphanumeric() || *c == '_')
+            .is_some_and(|c| c.is_alphanumeric() || *c == '_')
         {
             ident.push(chars.next().unwrap());
         }
@@ -1791,7 +1787,7 @@ fn parse_validation_dsl_str(
             chars.next();
             let mut depth = 1;
             let mut args = String::new();
-            while let Some(c) = chars.next() {
+            for c in chars.by_ref() {
                 match c {
                     '(' => {
                         depth += 1;
@@ -2436,12 +2432,11 @@ pub fn serde_rename_all_from_attrs(attrs: &[Attribute]) -> syn::Result<Option<Re
         }
 
         attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("rename_all") {
-                if let Some(value) = parse_serde_string_value(meta)? {
-                    if let Some(strategy) = serde_rename_strategy(&value) {
-                        rename_all = Some(strategy);
-                    }
-                }
+            if meta.path.is_ident("rename_all")
+                && let Some(value) = parse_serde_string_value(meta)?
+                && let Some(strategy) = serde_rename_strategy(&value)
+            {
+                rename_all = Some(strategy);
             }
             Ok(())
         })?;
@@ -2460,10 +2455,10 @@ pub fn serde_rename_from_attrs(attrs: &[Attribute]) -> syn::Result<Option<String
         }
 
         attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("rename") {
-                if let Some(value) = parse_serde_string_value(meta)? {
-                    rename.get_or_insert(value);
-                }
+            if meta.path.is_ident("rename")
+                && let Some(value) = parse_serde_string_value(meta)?
+            {
+                rename.get_or_insert(value);
             }
             Ok(())
         })?;
@@ -2496,10 +2491,10 @@ fn parse_serde_string_value(meta: syn::meta::ParseNestedMeta) -> syn::Result<Opt
         let is_deserialize = m.path.is_ident("deserialize");
         if is_serialize || is_deserialize {
             let rename = parse_serde_string_value(m)?;
-            if let Some(rename) = rename {
-                if value.is_none() || is_serialize {
-                    value = Some(rename);
-                }
+            if let Some(rename) = rename
+                && (value.is_none() || is_serialize)
+            {
+                value = Some(rename);
             }
         }
         Ok(())

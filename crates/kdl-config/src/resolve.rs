@@ -31,23 +31,22 @@ pub fn node_at<'a>(root: &'a Node, path: &str) -> Result<&'a Node, KdlConfigErro
     let mut segments = parse_path(path)?;
 
     let mut current = root;
-    if !current.name.is_empty() {
-        if let Some(first) = segments.first() {
-            if first.name == current.name {
-                if let Some(index) = first.index
-                    && index != 0
-                {
-                    return Err(KdlConfigError::custom(
-                        "KDL Path",
-                        format!(
-                            "root segment '{}' requires index 0, found {index}",
-                            first.name
-                        ),
-                    ));
-                }
-                segments.remove(0);
-            }
+    if !current.name.is_empty()
+        && let Some(first) = segments.first()
+        && first.name == current.name
+    {
+        if let Some(index) = first.index
+            && index != 0
+        {
+            return Err(KdlConfigError::custom(
+                "KDL Path",
+                format!(
+                    "root segment '{}' requires index 0, found {index}",
+                    first.name
+                ),
+            ));
         }
+        segments.remove(0);
     }
 
     for segment in &segments {
@@ -138,7 +137,7 @@ fn select_child<'a>(current: &'a Node, segment: &PathSegment) -> Result<&'a Node
         if let Some(node) = matches.get(index) {
             return Ok(node);
         }
-        return Err(KdlConfigError::custom(
+        Err(KdlConfigError::custom(
             "KDL Path",
             format!(
                 "node '{}[{}]' not found under {}",
@@ -146,7 +145,7 @@ fn select_child<'a>(current: &'a Node, segment: &PathSegment) -> Result<&'a Node
                 index,
                 display_node(current)
             ),
-        ));
+        ))
     } else {
         let first = matches.first().copied().ok_or_else(|| {
             KdlConfigError::custom(
@@ -218,6 +217,27 @@ config {
         let root = root();
         let node = node_at(&root, "/config[0]/search[0]").expect("node exists");
         assert_eq!(node.name, "search");
+    }
+
+    #[test]
+    fn indexes_count_only_same_named_siblings() {
+        let root = crate::parse_config(
+            r#"
+config {
+    task name="first"
+    note "between"
+    task name="second"
+}
+"#,
+        )
+        .expect("valid test config");
+
+        let task = node_at(&root, "/config[0]/task[1]").expect("second task exists");
+        assert_eq!(
+            task.attr("name"),
+            Some(&crate::Value::String("second".into()))
+        );
+        assert_eq!(task.path(), Some("/config[0]/task[1]"));
     }
 
     #[test]

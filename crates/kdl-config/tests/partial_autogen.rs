@@ -27,7 +27,7 @@ fn nested_subfield_non_clobber() {
         model: "m".into(),
         agentic: Agentic { max_calls: 8 },
     };
-    // A layer fragment that sets ONLY provider.
+    // A layer fragment that sets only `provider`.
     let p: AnswerPartial = kdl_config::parse_str("answer provider=\"openai\"").unwrap();
     let out = p.apply_to(base);
     assert_eq!(out.provider, "openai"); // overridden

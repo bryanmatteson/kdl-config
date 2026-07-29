@@ -40,10 +40,10 @@ fn parse_variant_attrs(attrs: &[Attribute]) -> syn::Result<VariantAttrs> {
         }
         attr.parse_nested_meta(|meta| apply_variant_meta(meta, &mut result))?;
     }
-    if result.name.is_none() {
-        if let Some(rename) = serde_rename_from_attrs(attrs)? {
-            result.name = Some(rename);
-        }
+    if result.name.is_none()
+        && let Some(rename) = serde_rename_from_attrs(attrs)?
+    {
+        result.name = Some(rename);
     }
     Ok(result)
 }

@@ -28,10 +28,11 @@ pub enum ConflictPolicy {
     Append,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum RootMode {
     /// Decode requires exactly one top-level node whose name matches the
     /// target struct's expected node name.
+    #[default]
     Strict,
     /// Try `Strict` first; on failure, wrap the document in a single node
     /// named `name` and try again. Useful when files may appear with or
@@ -48,12 +49,6 @@ pub enum RootMode {
     /// `koda.kdl` whose top-level nodes are the children of an implicit
     /// `config { ... }` block).
     Document { name: String },
-}
-
-impl Default for RootMode {
-    fn default() -> Self {
-        Self::Strict
-    }
 }
 
 /// Fragment preprocessor language accepted by parse entry points.

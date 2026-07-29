@@ -7,7 +7,7 @@ use crate::{
     DecodeContext, FromKdlValue, KdlConfigError, KdlDecode, KdlNode, KdlNodeExt, KdlRender,
     KdlUpdate, NodeRenderer, Placement, UpdateContext, Value, convert_value_checked,
 };
-use kdl::{KdlEntry, KdlValue};
+use kdl::KdlValue;
 
 /// Generic KDL-renderable scalar wrapper for map value nodes and other
 /// node-valued scalar shapes.
@@ -20,9 +20,14 @@ pub struct Scalar<T> {
 
 pub type ScalarString = Scalar<String>;
 pub type ScalarBool = Scalar<bool>;
+pub type ScalarI8 = Scalar<i8>;
+pub type ScalarI16 = Scalar<i16>;
 pub type ScalarI64 = Scalar<i64>;
 pub type ScalarI128 = Scalar<i128>;
 pub type ScalarI32 = Scalar<i32>;
+pub type ScalarIsize = Scalar<isize>;
+pub type ScalarU8 = Scalar<u8>;
+pub type ScalarU16 = Scalar<u16>;
 pub type ScalarU64 = Scalar<u64>;
 pub type ScalarU32 = Scalar<u32>;
 pub type ScalarUsize = Scalar<usize>;
@@ -118,7 +123,7 @@ impl<T: FromKdlValue> KdlDecode for Scalar<T> {
             .iter_children()
             .find(|child| child.base_name() == "value")
             .and_then(|child| child.arg(0))
-            .or_else(|| {
+            .or({
                 // If the node carries both map key and scalar payload as positional
                 // args, the scalar payload is conventionally the last arg.
                 inline_value
@@ -149,14 +154,215 @@ impl<T: Clone + Into<Value>> KdlRender for Scalar<T> {
 
 impl<T: Clone + Into<Value>> KdlUpdate for Scalar<T> {
     fn update(&self, node: &mut KdlNode, _ctx: &UpdateContext) -> Result<(), KdlConfigError> {
-        let value = crate::value_to_kdl(&self.value.clone().into());
+        let value = self.value.clone().into();
         node.entries_mut().clear();
-        node.entries_mut().push(KdlEntry::new(value));
+        node.entries_mut().push(crate::value_to_kdl_entry(&value));
         if let Some(children) = node.children_mut() {
             children.nodes_mut().clear();
         }
         Ok(())
     }
+}
+
+/// A validated KDL identifier that renders without quotation marks.
+///
+/// Unlike [`String`], this type always uses bare identifier syntax when
+/// rendered as a positional value, attribute, or scalar child value.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(transparent))]
+pub struct Identifier(String);
+
+/// Returned when a string cannot be represented as a bare KDL identifier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentifierError {
+    value: String,
+}
+
+impl IdentifierError {
+    fn new(value: String) -> Self {
+        Self { value }
+    }
+
+    /// Return the rejected string.
+    pub fn into_inner(self) -> String {
+        self.value
+    }
+}
+
+impl fmt::Display for IdentifierError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "'{}' is not a valid bare KDL identifier", self.value)
+    }
+}
+
+impl std::error::Error for IdentifierError {}
+
+impl Identifier {
+    /// Construct an identifier, rejecting strings that would require quotes.
+    pub fn new(value: impl Into<String>) -> Result<Self, IdentifierError> {
+        let value = value.into();
+        if is_valid_bare_identifier(&value) {
+            Ok(Self(value))
+        } else {
+            Err(IdentifierError::new(value))
+        }
+    }
+
+    /// Borrow the identifier text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Consume the newtype and return its identifier text.
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl fmt::Display for Identifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl FromStr for Identifier {
+    type Err = IdentifierError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::new(value)
+    }
+}
+
+impl TryFrom<String> for Identifier {
+    type Error = IdentifierError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl TryFrom<&str> for Identifier {
+    type Error = IdentifierError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl AsRef<str> for Identifier {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::ops::Deref for Identifier {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        self.as_str()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for Identifier {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = <String as serde::Deserialize>::deserialize(deserializer)?;
+        Self::new(value).map_err(serde::de::Error::custom)
+    }
+}
+
+impl FromKdlValue for Identifier {
+    const TYPE_NAME: &'static str = "identifier";
+
+    fn from_value(value: &KdlValue) -> Option<Self> {
+        match value {
+            KdlValue::String(value) => Self::new(value.clone()).ok(),
+            _ => None,
+        }
+    }
+}
+
+impl From<Identifier> for Value {
+    fn from(value: Identifier) -> Self {
+        Value::Identifier(value)
+    }
+}
+
+impl From<&Identifier> for Value {
+    fn from(value: &Identifier) -> Self {
+        Value::Identifier(value.clone())
+    }
+}
+
+impl KdlSchema for Identifier {
+    fn schema_ref() -> SchemaRef {
+        SchemaRef::Inline(KdlNodeSchema {
+            values: vec![SchemaValue {
+                ty: SchemaType::String,
+                required: true,
+                description: Some("bare KDL identifier".to_string()),
+                enum_values: None,
+                validations: vec![],
+            }],
+            ..Default::default()
+        })
+    }
+
+    fn register_definitions(registry: &mut SchemaRegistry) {
+        <String as KdlSchema>::register_definitions(registry);
+    }
+}
+
+impl KdlRender for Identifier {
+    fn render<W: std::fmt::Write>(
+        &self,
+        w: &mut W,
+        name: &str,
+        _indent: usize,
+    ) -> std::fmt::Result {
+        let mut renderer = NodeRenderer::new(name, crate::Modifier::Inherit);
+        renderer.positional(0, &Value::from(self));
+        write!(w, "{}", renderer.render())
+    }
+}
+
+impl KdlDecode for Identifier {
+    fn decode(node: &KdlNode, _ctx: &DecodeContext) -> Result<Self, KdlConfigError> {
+        let value = node.arg(0).ok_or_else(|| {
+            KdlConfigError::missing_required(
+                "Identifier",
+                "value",
+                "value",
+                Placement::AttrPositional,
+            )
+        })?;
+        convert_value_checked::<Self>(
+            value,
+            "Identifier",
+            "identifier",
+            "identifier",
+            Placement::Value,
+        )
+    }
+}
+
+impl KdlUpdate for Identifier {
+    fn update(&self, node: &mut KdlNode, _ctx: &UpdateContext) -> Result<(), KdlConfigError> {
+        node.entries_mut().clear();
+        node.entries_mut()
+            .push(crate::value_to_kdl_entry(&Value::from(self)));
+        if let Some(children) = node.children_mut() {
+            children.nodes_mut().clear();
+        }
+        Ok(())
+    }
+}
+
+fn is_valid_bare_identifier(value: &str) -> bool {
+    value
+        .parse::<kdl::KdlIdentifier>()
+        .is_ok_and(|identifier| identifier.value() == value && identifier.repr() == Some(value))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -297,13 +503,15 @@ impl fmt::Display for Duration {
         const MS_PER_HOUR: u128 = 60 * MS_PER_MIN;
         const MS_PER_DAY: u128 = 24 * MS_PER_HOUR;
 
-        if total_ms % MS_PER_DAY == 0 {
+        if total_ms == 0 {
+            write!(f, "0ms")
+        } else if total_ms.is_multiple_of(MS_PER_DAY) {
             write!(f, "{}d", total_ms / MS_PER_DAY)
-        } else if total_ms % MS_PER_HOUR == 0 {
+        } else if total_ms.is_multiple_of(MS_PER_HOUR) {
             write!(f, "{}h", total_ms / MS_PER_HOUR)
-        } else if total_ms % MS_PER_MIN == 0 {
+        } else if total_ms.is_multiple_of(MS_PER_MIN) {
             write!(f, "{}m", total_ms / MS_PER_MIN)
-        } else if total_ms % MS_PER_SEC == 0 {
+        } else if total_ms.is_multiple_of(MS_PER_SEC) {
             write!(f, "{}s", total_ms / MS_PER_SEC)
         } else {
             write!(f, "{}ms", total_ms)
@@ -358,6 +566,19 @@ impl KdlSchema for Duration {
     }
 }
 
+impl KdlRender for Duration {
+    fn render<W: std::fmt::Write>(
+        &self,
+        w: &mut W,
+        name: &str,
+        _indent: usize,
+    ) -> std::fmt::Result {
+        let mut renderer = NodeRenderer::new(name, crate::Modifier::Inherit);
+        renderer.positional(0, &Value::from(*self));
+        write!(w, "{}", renderer.render())
+    }
+}
+
 impl KdlDecode for Duration {
     fn decode(node: &KdlNode, _ctx: &DecodeContext) -> Result<Self, KdlConfigError> {
         let null_value = KdlValue::Null;
@@ -376,7 +597,7 @@ impl KdlDecode for Duration {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[cfg_attr(feature = "serde", serde(transparent))]
 pub struct Weight(f64);
 
@@ -403,6 +624,14 @@ impl fmt::Display for WeightError {
 }
 
 impl std::error::Error for WeightError {}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for Weight {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = <f64 as serde::Deserialize>::deserialize(deserializer)?;
+        Self::new(value).map_err(serde::de::Error::custom)
+    }
+}
 
 impl Weight {
     pub fn new(value: f64) -> Result<Self, WeightError> {
@@ -471,6 +700,19 @@ impl KdlSchema for Weight {
     }
 }
 
+impl KdlRender for Weight {
+    fn render<W: std::fmt::Write>(
+        &self,
+        w: &mut W,
+        name: &str,
+        _indent: usize,
+    ) -> std::fmt::Result {
+        let mut renderer = NodeRenderer::new(name, crate::Modifier::Inherit);
+        renderer.positional(0, &Value::from(*self));
+        write!(w, "{}", renderer.render())
+    }
+}
+
 impl KdlDecode for Weight {
     fn decode(node: &KdlNode, _ctx: &DecodeContext) -> Result<Self, KdlConfigError> {
         let null_value = KdlValue::Null;
@@ -508,7 +750,7 @@ fn duration_from_millis_f64(millis: f64) -> Option<std::time::Duration> {
 
 /// A positive count guaranteed to be at least 1.
 ///
-/// Uses `NonZeroU32` internally for niche optimization (Option<PositiveCount>
+/// Uses `NonZeroU32` internally for niche optimization (`Option<PositiveCount>`
 /// has the same size as PositiveCount).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -626,6 +868,16 @@ impl KdlRender for PositiveCount {
     }
 }
 
+impl KdlSchema for PositiveCount {
+    fn schema_ref() -> SchemaRef {
+        <u32 as KdlSchema>::schema_ref()
+    }
+
+    fn register_definitions(registry: &mut SchemaRegistry) {
+        <u32 as KdlSchema>::register_definitions(registry);
+    }
+}
+
 impl FromKdlValue for PositiveCount {
     const TYPE_NAME: &'static str = "integer";
     fn from_value(value: &KdlValue) -> Option<Self> {
@@ -641,7 +893,7 @@ impl From<PositiveCount> for Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{Duration, PositiveCount, ScalarI64, ScalarString, Weight};
+    use super::{Duration, Identifier, PositiveCount, ScalarI64, ScalarString, Weight};
     use crate::FromKdlValue;
     use crate::KdlValue;
 
@@ -664,6 +916,58 @@ mod tests {
 
         let d = Duration::parse("500").unwrap();
         assert_eq!(d.as_millis(), 500);
+    }
+
+    #[test]
+    fn zero_duration_displays_as_milliseconds() {
+        assert_eq!(Duration::from_millis(0).to_string(), "0ms");
+    }
+
+    #[test]
+    fn identifier_enforces_bare_syntax() {
+        let identifier = Identifier::new("alpha-beta_1").unwrap();
+        assert_eq!(identifier.as_str(), "alpha-beta_1");
+        assert!(Identifier::new("über").is_ok());
+        assert!(Identifier::new("+target").is_ok());
+        assert!(Identifier::new(".profile").is_ok());
+        assert!(Identifier::new("").is_err());
+        assert!(Identifier::new("two words").is_err());
+        assert!(Identifier::new("1st").is_err());
+        assert!(Identifier::new("true").is_err());
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn identifier_deserialization_preserves_bare_syntax() {
+        use serde::Deserialize;
+
+        let valid = Identifier::deserialize(serde::de::value::StringDeserializer::<
+            serde::de::value::Error,
+        >::new("alpha-beta".to_string()))
+        .unwrap();
+        assert_eq!(valid.as_str(), "alpha-beta");
+
+        let invalid = Identifier::deserialize(serde::de::value::StringDeserializer::<
+            serde::de::value::Error,
+        >::new("two words".to_string()));
+        assert!(invalid.is_err());
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn weight_deserialization_preserves_bounds() {
+        use serde::Deserialize;
+
+        let valid = Weight::deserialize(
+            serde::de::value::F64Deserializer::<serde::de::value::Error>::new(0.5),
+        )
+        .unwrap();
+        assert_eq!(valid.get(), 0.5);
+
+        let invalid = Weight::deserialize(serde::de::value::F64Deserializer::<
+            serde::de::value::Error,
+        >::new(2.0));
+        assert!(invalid.is_err());
     }
 
     #[test]

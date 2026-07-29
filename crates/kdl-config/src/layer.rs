@@ -7,15 +7,17 @@
 //!   - `+node` appends a new sibling.
 //!   - `!node` replaces all existing nodes with that name.
 //!   - `-node` removes all existing nodes with that name.
+//!   - `~node` explicitly merges into the existing same-name node.
 //! - In preserve-modifier modes, modifiers are retained on nodes that are kept,
 //!   but merged nodes are normalized to `Modifier::Inherit` to avoid mixed provenance.
 
 use crate::{KdlConfigError, KdlDecode, Node, ParseConfig, parse_str_with_config, render_node};
 
 /// Controls how layers are merged.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LayerMerge {
     /// Merge nodes with the same name and append otherwise.
+    #[default]
     ByName,
     /// Append all nodes without merging by name.
     Append,
@@ -23,12 +25,6 @@ pub enum LayerMerge {
     ByNamePreserveModifiers,
     /// Append all nodes without merging by name and preserve modifiers in the output.
     AppendPreserveModifiers,
-}
-
-impl Default for LayerMerge {
-    fn default() -> Self {
-        LayerMerge::ByName
-    }
 }
 
 /// Merge multiple parsed KDL documents into a single root node.
@@ -84,11 +80,11 @@ fn apply_layer_child(
             root.add_child(child);
         }
         crate::Modifier::Flatten => {
-            root.merge_child_by_name_with(child, policy);
+            root.overlay_child_by_name_with(child, policy);
         }
         crate::Modifier::Inherit => {
             if by_name {
-                root.merge_child_by_name_with(child, policy);
+                root.overlay_child_by_name_with(child, policy);
             } else {
                 if matches!(policy, crate::MergeModifierPolicy::Consume) {
                     child.modifier = crate::Modifier::Inherit;
@@ -111,20 +107,18 @@ pub fn parse_layered_with_config<T: KdlDecode>(
 ) -> Result<T, KdlConfigError> {
     let merged = merge_layers(layers);
     let children = merged.children();
-    match children.len() {
-        0 => Err(KdlConfigError::custom(
+    if children.is_empty() {
+        return Err(KdlConfigError::custom(
             "KDL Document",
             "expected a single top-level node, found none",
-        )),
-        1 => {
-            let rendered = render_node(&children[0]);
-            parse_str_with_config(&rendered, config)
-        }
-        count => Err(KdlConfigError::custom(
-            "KDL Document",
-            format!("expected a single top-level node, found {count}"),
-        )),
+        ));
     }
+    let rendered = children
+        .iter()
+        .map(render_node)
+        .collect::<Vec<_>>()
+        .join("\n");
+    parse_str_with_config(&rendered, config)
 }
 
 #[cfg(test)]
@@ -144,7 +138,7 @@ mod tests {
         assert_eq!(merged.children().len(), 1);
         let config = merged.child("config").unwrap();
         let values = config.attr_values("name").unwrap();
-        assert_eq!(values.len(), 2);
+        assert_eq!(values, [Value::String("two".into())]);
     }
 
     #[test]

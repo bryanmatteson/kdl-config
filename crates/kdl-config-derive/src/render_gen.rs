@@ -3,8 +3,8 @@ use quote::quote;
 use syn::Ident;
 
 use crate::attrs::{
-    BoolMode, CollectionMode, DefaultPlacement, FieldInfo, FieldKind, FlagStyle, RenderPlacement,
-    StructAttrs, field_kind,
+    BoolMode, CollectionMode, DefaultPlacement, FieldInfo, FieldKind, FieldOrder, FlagStyle,
+    RenderPlacement, StructAttrs, field_kind,
 };
 
 /// Generate a `Value::from(...)` expression, optionally converting through an intermediate type.
@@ -87,10 +87,13 @@ pub(crate) fn render_body_with_accessor(
 ) -> TokenStream {
     let ordered_render = render_fields_in_order(struct_attrs, fields, accessor);
     let modifier_expr = modifier_expr.unwrap_or_else(|| modifier_expr_for(fields, accessor));
+    let field_order = runtime_field_order(struct_attrs.field_order);
+    let finish_children = finish_rendered_children(struct_attrs.field_order);
 
     quote! {
         {
             let mut renderer = ::kdl_config::NodeRenderer::new(#name_expr, #modifier_expr);
+            renderer.with_field_order(#field_order);
 
             let mut value_nodes: ::std::vec::Vec<(String, usize, String)> = ::std::vec::Vec::new();
             let mut child_nodes: ::std::vec::Vec<(String, usize, String)> = ::std::vec::Vec::new();
@@ -98,19 +101,7 @@ pub(crate) fn render_body_with_accessor(
 
             #ordered_render
 
-            value_nodes.sort_by(|(a_name, a_idx, _), (b_name, b_idx, _)| {
-                a_name.cmp(b_name).then(a_idx.cmp(b_idx))
-            });
-            for (_, _, rendered) in value_nodes {
-                renderer.child(rendered);
-            }
-
-            child_nodes.sort_by(|(a_name, a_idx, _), (b_name, b_idx, _)| {
-                a_name.cmp(b_name).then(a_idx.cmp(b_idx))
-            });
-            for (_, _, rendered) in child_nodes {
-                renderer.child(rendered);
-            }
+            #finish_children
 
             renderer.render()
         }
@@ -126,10 +117,18 @@ pub(crate) fn render_node_body_with_accessor(
 ) -> TokenStream {
     let ordered_render = render_fields_in_order_node(struct_attrs, fields, accessor);
     let modifier_expr = modifier_expr.unwrap_or_else(|| modifier_expr_for(fields, accessor));
+    let field_order = runtime_field_order(struct_attrs.field_order);
+    let finish_children = finish_node_children(struct_attrs.field_order);
+    let sort_flags = if struct_attrs.field_order == FieldOrder::Lexicographical {
+        quote! { flag_args.sort(); }
+    } else {
+        quote! {}
+    };
 
     quote! {
         let mut node = ::kdl_config::Node::named(#name_expr);
         node.modifier = #modifier_expr;
+        node.set_field_order(#field_order);
 
         let mut positional_args: ::std::vec::Vec<(usize, ::kdl_config::Value, ::core::option::Option<String>)> = ::std::vec::Vec::new();
         let mut flag_args: ::std::vec::Vec<String> = ::std::vec::Vec::new();
@@ -144,25 +143,94 @@ pub(crate) fn render_node_body_with_accessor(
             node.add_arg_with_repr(value, repr);
         }
 
+        #sort_flags
         for flag in flag_args {
             let repr = ::kdl_config::render_key(&flag);
             node.add_arg_with_repr(::kdl_config::Value::String(flag), Some(repr));
         }
 
-        value_nodes.sort_by(|(a_name, a_idx, _), (b_name, b_idx, _)| {
-            a_name.cmp(b_name).then(a_idx.cmp(b_idx))
-        });
-        child_nodes.sort_by(|(a_name, a_idx, _), (b_name, b_idx, _)| {
-            a_name.cmp(b_name).then(a_idx.cmp(b_idx))
-        });
-        for (_, _, child) in value_nodes {
-            node.add_child(child);
-        }
-        for (_, _, child) in child_nodes {
-            node.add_child(child);
-        }
+        #finish_children
 
         node
+    }
+}
+
+fn runtime_field_order(field_order: FieldOrder) -> TokenStream {
+    match field_order {
+        FieldOrder::Canonical => quote! { ::kdl_config::FieldOrder::Canonical },
+        FieldOrder::Declaration => quote! { ::kdl_config::FieldOrder::Declaration },
+        FieldOrder::Lexicographical => quote! { ::kdl_config::FieldOrder::Lexicographical },
+    }
+}
+
+fn finish_rendered_children(field_order: FieldOrder) -> TokenStream {
+    match field_order {
+        FieldOrder::Canonical => quote! {
+            value_nodes.sort_by(|(a_name, a_idx, _), (b_name, b_idx, _)| {
+                a_name.cmp(b_name).then(a_idx.cmp(b_idx))
+            });
+            for (_, _, rendered) in value_nodes {
+                renderer.child(rendered);
+            }
+
+            child_nodes.sort_by(|(a_name, a_idx, _), (b_name, b_idx, _)| {
+                a_name.cmp(b_name).then(a_idx.cmp(b_idx))
+            });
+            for (_, _, rendered) in child_nodes {
+                renderer.child(rendered);
+            }
+        },
+        FieldOrder::Declaration => quote! {
+            value_nodes.append(&mut child_nodes);
+            value_nodes.sort_by_key(|(_, idx, _)| *idx);
+            for (_, _, rendered) in value_nodes {
+                renderer.child(rendered);
+            }
+        },
+        FieldOrder::Lexicographical => quote! {
+            value_nodes.append(&mut child_nodes);
+            value_nodes.sort_by(|(a_name, a_idx, _), (b_name, b_idx, _)| {
+                a_name.cmp(b_name).then(a_idx.cmp(b_idx))
+            });
+            for (_, _, rendered) in value_nodes {
+                renderer.child(rendered);
+            }
+        },
+    }
+}
+
+fn finish_node_children(field_order: FieldOrder) -> TokenStream {
+    match field_order {
+        FieldOrder::Canonical => quote! {
+            value_nodes.sort_by(|(a_name, a_idx, _), (b_name, b_idx, _)| {
+                a_name.cmp(b_name).then(a_idx.cmp(b_idx))
+            });
+            child_nodes.sort_by(|(a_name, a_idx, _), (b_name, b_idx, _)| {
+                a_name.cmp(b_name).then(a_idx.cmp(b_idx))
+            });
+            for (_, _, child) in value_nodes {
+                node.add_child(child);
+            }
+            for (_, _, child) in child_nodes {
+                node.add_child(child);
+            }
+        },
+        FieldOrder::Declaration => quote! {
+            value_nodes.append(&mut child_nodes);
+            value_nodes.sort_by_key(|(_, idx, _)| *idx);
+            for (_, _, child) in value_nodes {
+                node.add_child(child);
+            }
+        },
+        FieldOrder::Lexicographical => quote! {
+            value_nodes.append(&mut child_nodes);
+            value_nodes.sort_by(|(a_name, a_idx, _), (b_name, b_idx, _)| {
+                a_name.cmp(b_name).then(a_idx.cmp(b_idx))
+            });
+            for (_, _, child) in value_nodes {
+                node.add_child(child);
+            }
+        },
     }
 }
 
@@ -298,7 +366,6 @@ fn is_presence_only_bool(field: &FieldInfo, struct_attrs: &StructAttrs) -> bool 
             field.bool_mode.as_ref().unwrap_or(
                 &struct_attrs
                     .default_bool
-                    .clone()
                     .unwrap_or(BoolMode::PresenceAndValue)
             ),
             BoolMode::PresenceOnly
@@ -307,11 +374,10 @@ fn is_presence_only_bool(field: &FieldInfo, struct_attrs: &StructAttrs) -> bool 
 
 /// Determine the render placement for a field.
 ///
-/// NOTE: This intentionally differs from `update_gen::render_placement_for` in
-/// collection handling. Render dispatches on `CollectionMode` (Registry vs
-/// ChildrenMap → Children) to produce the correct output shape, while update
-/// always returns `Registry` because it patches collections via registry
-/// semantics regardless of the underlying mode.
+/// This intentionally differs from `update_gen::render_placement_for` for
+/// collections. Rendering dispatches on `CollectionMode` (`Registry` versus
+/// `ChildrenMap` to `Children`) to produce its output shape, while updates use
+/// registry semantics to patch every collection mode.
 fn render_placement_for(
     struct_attrs: &StructAttrs,
     field: &FieldInfo,
@@ -361,7 +427,6 @@ fn render_placement_for(
 
     let default_placement = struct_attrs
         .default_placement
-        .clone()
         .unwrap_or(DefaultPlacement::Exhaustive);
     match kind {
         // For scalar values, always render as attrs for compact inline format
@@ -571,19 +636,15 @@ fn render_flag_fields(
         let key = &field.kdl_key;
         let cond = render_condition(field, &access);
 
-        let bool_mode = field.bool_mode.clone().unwrap_or(
+        let bool_mode = field.bool_mode.unwrap_or(
             struct_attrs
                 .default_bool
-                .clone()
                 .unwrap_or(BoolMode::PresenceAndValue),
         );
         let bool_mode_tokens = bool_mode_tokens(bool_mode);
-        let flag_style = field.flag_style.clone().unwrap_or(
-            struct_attrs
-                .default_flag_style
-                .clone()
-                .unwrap_or(FlagStyle::Both),
-        );
+        let flag_style = field
+            .flag_style
+            .unwrap_or(struct_attrs.default_flag_style.unwrap_or(FlagStyle::Both));
 
         let (pos_flag, neg_flag) = match &field.placement.flag {
             Some((Some(pos), Some(neg))) => (pos.clone(), neg.clone()),
@@ -662,17 +723,15 @@ fn render_value_fields(
         let key = &field.kdl_key;
         let cond = render_condition(field, &access);
 
-        let bool_mode = field.bool_mode.clone().unwrap_or(
+        let bool_mode = field.bool_mode.unwrap_or(
             struct_attrs
                 .default_bool
-                .clone()
                 .unwrap_or(BoolMode::PresenceAndValue),
         );
         let bool_mode_tokens = bool_mode_tokens(bool_mode);
 
         let render_body = if field.is_vec || field.is_option_vec {
-            let map_fn = if field.from_type.is_some() {
-                let from_ty = field.from_type.as_ref().unwrap();
+            let map_fn = if let Some(from_ty) = &field.from_type {
                 quote! { |v| ::kdl_config::Value::from(<#from_ty>::from(v)) }
             } else {
                 quote! { ::kdl_config::Value::from }
@@ -780,8 +839,11 @@ fn render_child_fields(
 
         let render_body = if tagged_child {
             let tag_attr = field.tag_attr.as_ref().map(|value| quote! { #value });
-            let hoist_attrs: Vec<TokenStream> =
-                field.hoist_attrs.iter().map(|value| quote! { #value }).collect();
+            let hoist_attrs: Vec<TokenStream> = field
+                .hoist_attrs
+                .iter()
+                .map(|value| quote! { #value })
+                .collect();
             let hoist_render = hoist_attrs.iter().map(|attr| {
                 quote! {
                     if let Some(values) = child.attr_values(#attr).map(|values| values.to_vec()) {
@@ -1145,7 +1207,7 @@ fn render_flatten_fields(
                             renderer.positional(idx, arg);
                         }
                     }
-                    for (attr_key, values) in flattened.attrs() {
+                    for (attr_key, values) in flattened.ordered_attrs() {
                         let key_repr = flattened.attr_repr(attr_key);
                         for value in values {
                             let rendered = ::kdl_config::render_value(value);
@@ -1172,7 +1234,7 @@ fn render_flatten_fields(
                         renderer.positional(idx, arg);
                     }
                 }
-                for (attr_key, values) in flattened.attrs() {
+                for (attr_key, values) in flattened.ordered_attrs() {
                     let key_repr = flattened.attr_repr(attr_key);
                     for value in values {
                         let rendered = ::kdl_config::render_value(value);
@@ -1332,19 +1394,15 @@ fn render_flag_fields_node(
         let key = &field.kdl_key;
         let cond = render_condition(field, &access);
 
-        let bool_mode = field.bool_mode.clone().unwrap_or(
+        let bool_mode = field.bool_mode.unwrap_or(
             struct_attrs
                 .default_bool
-                .clone()
                 .unwrap_or(BoolMode::PresenceAndValue),
         );
         let bool_mode_tokens = bool_mode_tokens(bool_mode);
-        let flag_style = field.flag_style.clone().unwrap_or(
-            struct_attrs
-                .default_flag_style
-                .clone()
-                .unwrap_or(FlagStyle::Both),
-        );
+        let flag_style = field
+            .flag_style
+            .unwrap_or(struct_attrs.default_flag_style.unwrap_or(FlagStyle::Both));
 
         let (pos_flag, neg_flag) = match &field.placement.flag {
             Some((Some(pos), Some(neg))) => (pos.clone(), neg.clone()),
@@ -1423,17 +1481,15 @@ fn render_value_fields_node(
         let key = &field.kdl_key;
         let cond = render_condition(field, &access);
 
-        let bool_mode = field.bool_mode.clone().unwrap_or(
+        let bool_mode = field.bool_mode.unwrap_or(
             struct_attrs
                 .default_bool
-                .clone()
                 .unwrap_or(BoolMode::PresenceAndValue),
         );
         let bool_mode_tokens = bool_mode_tokens(bool_mode);
 
         let render_body = if field.is_vec || field.is_option_vec {
-            let map_fn = if field.from_type.is_some() {
-                let from_ty = field.from_type.as_ref().unwrap();
+            let map_fn = if let Some(from_ty) = &field.from_type {
                 quote! { |v| ::kdl_config::Value::from(<#from_ty>::from(v)) }
             } else {
                 quote! { ::kdl_config::Value::from }
@@ -1543,8 +1599,11 @@ fn render_child_fields_node(
 
         let render_body = if tagged_child {
             let tag_attr = field.tag_attr.as_ref().map(|value| quote! { #value });
-            let hoist_attrs: Vec<TokenStream> =
-                field.hoist_attrs.iter().map(|value| quote! { #value }).collect();
+            let hoist_attrs: Vec<TokenStream> = field
+                .hoist_attrs
+                .iter()
+                .map(|value| quote! { #value })
+                .collect();
             let hoist_render = hoist_attrs.iter().map(|attr| {
                 quote! {
                     if let Some(values) = child.attr_values(#attr).map(|values| values.to_vec()) {
@@ -1923,7 +1982,7 @@ fn render_flatten_fields_node(
                         let repr = flattened.arg_repr(offset).map(|repr| repr.to_string());
                         positional_args.push((idx, arg.clone(), repr));
                     }
-                    for (attr_key, values) in flattened.attrs() {
+                    for (attr_key, values) in flattened.ordered_attrs() {
                         let key_repr = flattened.attr_repr(attr_key).map(|repr| repr.to_string());
                         if let Some(key_repr) = key_repr {
                             node.set_attr_repr(attr_key, key_repr);
@@ -1953,7 +2012,7 @@ fn render_flatten_fields_node(
                     let repr = flattened.arg_repr(offset).map(|repr| repr.to_string());
                     positional_args.push((idx, arg.clone(), repr));
                 }
-                for (attr_key, values) in flattened.attrs() {
+                for (attr_key, values) in flattened.ordered_attrs() {
                     let key_repr = flattened.attr_repr(attr_key).map(|repr| repr.to_string());
                     if let Some(key_repr) = key_repr {
                         node.set_attr_repr(attr_key, key_repr);

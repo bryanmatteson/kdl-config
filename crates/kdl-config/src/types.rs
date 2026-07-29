@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeLocation {
+    pub source: Option<PathBuf>,
     pub line: usize,
     pub column: usize,
 }
@@ -23,6 +24,19 @@ pub enum MergeModifierPolicy {
     Preserve,
 }
 
+/// Ordering policy used when derived values are rendered canonically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FieldOrder {
+    /// Preserve the crate's compatibility-oriented canonical layout: sorted
+    /// properties, then sorted scalar value children, then sorted node children.
+    #[default]
+    Canonical,
+    /// Preserve Rust field declaration order within each KDL structural level.
+    Declaration,
+    /// Sort properties and all children lexicographically by their rendered KDL name.
+    Lexicographical,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Null,
@@ -30,6 +44,8 @@ pub enum Value {
     Int(i128),
     Float(f64),
     String(String),
+    /// A validated string that must render using KDL's bare identifier syntax.
+    Identifier(crate::newtypes::Identifier),
     Path(PathBuf),
     Array(Vec<Value>),
 }
@@ -63,6 +79,20 @@ impl From<bool> for Value {
         Value::Bool(value)
     }
 }
+
+macro_rules! impl_value_from_integer {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl From<$ty> for Value {
+                fn from(value: $ty) -> Self {
+                    Value::Int(value as i128)
+                }
+            }
+        )+
+    };
+}
+
+impl_value_from_integer!(i8, i16, isize, u8, u16);
 
 impl From<i64> for Value {
     fn from(value: i64) -> Self {
@@ -158,6 +188,7 @@ impl Value {
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Value::String(s) => Some(s),
+            Value::Identifier(s) => Some(s.as_str()),
             _ => None,
         }
     }
@@ -183,6 +214,7 @@ impl Value {
             Value::Int(_) => "int",
             Value::Float(_) => "float",
             Value::String(_) => "string",
+            Value::Identifier(_) => "identifier",
             Value::Path(_) => "path",
             Value::Array(_) => "array",
         }
@@ -199,8 +231,10 @@ pub struct Node {
     args: Vec<Value>,
     arg_reprs: Vec<Option<String>>,
     attrs: HashMap<String, Vec<Value>>,
+    attr_order: Vec<String>,
     attr_reprs: HashMap<String, String>,
     children: Vec<Node>,
+    field_order: FieldOrder,
 }
 
 impl Node {
@@ -248,7 +282,7 @@ impl Node {
     }
 
     pub fn with_attr(mut self, key: impl Into<String>, value: Value) -> Self {
-        self.attrs.entry(key.into()).or_default().push(value);
+        self.set_attr(key, value);
         self
     }
 
@@ -287,7 +321,11 @@ impl Node {
     }
 
     pub fn set_attr(&mut self, key: impl Into<String>, value: Value) {
-        self.attrs.entry(key.into()).or_default().push(value);
+        let key = key.into();
+        if !self.attrs.contains_key(&key) {
+            self.attr_order.push(key.clone());
+        }
+        self.attrs.entry(key).or_default().push(value);
     }
 
     pub fn set_attr_repr(&mut self, key: impl Into<String>, repr: impl Into<String>) {
@@ -310,12 +348,44 @@ impl Node {
         &self.attrs
     }
 
+    /// Return attributes in the node's configured rendering order.
+    pub fn ordered_attrs(&self) -> Vec<(&str, &[Value])> {
+        let mut keys: Vec<&str> = match self.field_order {
+            FieldOrder::Declaration => self.attr_order.iter().map(String::as_str).collect(),
+            FieldOrder::Canonical | FieldOrder::Lexicographical => {
+                self.attrs.keys().map(String::as_str).collect()
+            }
+        };
+        if self.field_order != FieldOrder::Declaration {
+            keys.sort_unstable();
+        }
+        keys.into_iter()
+            .filter_map(|key| self.attrs.get(key).map(|values| (key, values.as_slice())))
+            .collect()
+    }
+
+    /// Set the ordering policy used when this node is rendered.
+    pub fn set_field_order(&mut self, field_order: FieldOrder) {
+        self.field_order = field_order;
+    }
+
+    /// Set the ordering policy used when this node is rendered.
+    pub fn with_field_order(mut self, field_order: FieldOrder) -> Self {
+        self.field_order = field_order;
+        self
+    }
+
+    /// Return the ordering policy used when this node is rendered.
+    pub fn field_order(&self) -> FieldOrder {
+        self.field_order
+    }
+
     pub fn name_repr(&self) -> Option<&str> {
         self.name_repr.as_deref()
     }
 
     pub fn location(&self) -> Option<NodeLocation> {
-        self.location
+        self.location.clone()
     }
 
     pub fn path(&self) -> Option<&str> {
@@ -372,6 +442,7 @@ impl Node {
         }
         let mut copy = self.clone();
         copy.attrs.remove(key);
+        copy.attr_order.retain(|candidate| candidate != key);
         copy.attr_reprs.remove(key);
         copy
     }
@@ -436,6 +507,11 @@ impl Node {
         self.args.extend(other.args);
         self.arg_reprs.extend(other.arg_reprs);
 
+        for key in other.attr_order {
+            if !self.attrs.contains_key(&key) {
+                self.attr_order.push(key);
+            }
+        }
         for (key, values) in other.attrs {
             self.attrs.entry(key).or_default().extend(values);
         }
@@ -494,6 +570,96 @@ impl Node {
         }
     }
 
+    /// Overlay a child node by name using layered-configuration semantics.
+    ///
+    /// Unlike [`Self::merge_child_by_name_with`], values supplied by the later
+    /// node replace earlier arguments and same-key attributes. Repeated values
+    /// within the later node are preserved. Child nodes continue to merge
+    /// recursively by name unless a modifier requests append, replace, or
+    /// removal.
+    pub(crate) fn overlay_child_by_name_with(
+        &mut self,
+        mut child: Node,
+        policy: MergeModifierPolicy,
+    ) {
+        match child.modifier {
+            Modifier::Remove => {
+                self.remove_children_named(&child.name);
+            }
+            Modifier::Replace => {
+                self.remove_children_named(&child.name);
+                if matches!(policy, MergeModifierPolicy::Consume) {
+                    child.modifier = Modifier::Inherit;
+                }
+                self.children.push(child);
+            }
+            Modifier::Append => {
+                if matches!(policy, MergeModifierPolicy::Consume) {
+                    child.modifier = Modifier::Inherit;
+                }
+                self.children.push(child);
+            }
+            Modifier::Flatten | Modifier::Inherit => {
+                if let Some(existing) = self.children.iter_mut().find(|c| c.name == child.name) {
+                    existing.overlay_with(child, policy);
+                } else {
+                    if matches!(policy, MergeModifierPolicy::Consume) {
+                        child.modifier = Modifier::Inherit;
+                    }
+                    self.children.push(child);
+                }
+            }
+        }
+    }
+
+    fn overlay_with(&mut self, mut other: Node, policy: MergeModifierPolicy) {
+        if other.modifier == Modifier::Replace {
+            if matches!(policy, MergeModifierPolicy::Consume) {
+                other.modifier = Modifier::Inherit;
+            }
+            *self = other;
+            return;
+        }
+
+        if matches!(policy, MergeModifierPolicy::Consume) {
+            other.modifier = Modifier::Inherit;
+        }
+
+        if other.name_repr.is_some() {
+            self.name_repr = other.name_repr.take();
+        }
+        if other.location.is_some() {
+            self.location = other.location;
+        }
+        if other.path.is_some() {
+            self.path = other.path.take();
+        }
+        if matches!(policy, MergeModifierPolicy::Preserve) {
+            self.modifier = Modifier::Inherit;
+        }
+
+        if !other.args.is_empty() {
+            self.args = other.args;
+            self.arg_reprs = other.arg_reprs;
+        }
+
+        for key in other.attr_order {
+            if !self.attrs.contains_key(&key) {
+                self.attr_order.push(key);
+            }
+        }
+        for (key, values) in other.attrs {
+            self.attrs.insert(key, values);
+        }
+        for (key, repr) in other.attr_reprs {
+            self.attr_reprs.insert(key, repr);
+        }
+
+        for child in other.children {
+            self.overlay_child_by_name_with(child, policy);
+        }
+    }
+
     pub fn value(&self) -> Value {
         let args = self.args();
         let children = self.children();
@@ -501,8 +667,8 @@ impl Node {
             if children.is_empty() {
                 return Value::Null;
             }
-            return children.get(0).unwrap().value();
+            return children.first().unwrap().value();
         }
-        args.get(0).unwrap_or(&Value::Null).clone()
+        args.first().unwrap_or(&Value::Null).clone()
     }
 }

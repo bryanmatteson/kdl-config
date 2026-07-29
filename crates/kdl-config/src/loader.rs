@@ -84,6 +84,7 @@ impl LayerMeta {
 
 /// Sources that can contribute a layer.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum LayerInput {
     File(PathBuf),
     Text { id: String, content: String },
@@ -216,13 +217,13 @@ impl KdlLoader {
         Self::default()
     }
 
-    /// Set merge behavior used by [`load_merged`], [`load`] and report variants.
+    /// Set merge behavior used by [`Self::load_merged`], [`Self::load`] and report variants.
     pub fn with_merge_mode(mut self, merge_mode: LayerMerge) -> Self {
         self.merge_mode = merge_mode;
         self
     }
 
-    /// Set merge behavior used by [`load_merged`], [`load`] and report variants.
+    /// Set merge behavior used by [`Self::load_merged`], [`Self::load`] and report variants.
     pub fn set_merge_mode(&mut self, merge_mode: LayerMerge) -> &mut Self {
         self.merge_mode = merge_mode;
         self
@@ -396,20 +397,18 @@ fn parse_merged_with_config<T: KdlDecode>(
     config: &ParseConfig,
 ) -> Result<T, KdlConfigError> {
     let children = merged.children();
-    match children.len() {
-        0 => Err(KdlConfigError::custom(
+    if children.is_empty() {
+        return Err(KdlConfigError::custom(
             "KDL Document",
             "expected a single top-level node, found none",
-        )),
-        1 => {
-            let rendered = render_node_with_config(&children[0], config);
-            parse_str_with_config(&rendered, config)
-        }
-        count => Err(KdlConfigError::custom(
-            "KDL Document",
-            format!("expected a single top-level node, found {count}"),
-        )),
+        ));
     }
+    let rendered = children
+        .iter()
+        .map(|child| render_node_with_config(child, config))
+        .collect::<Vec<_>>()
+        .join("\n");
+    parse_str_with_config(&rendered, config)
 }
 
 #[derive(Debug, Clone)]
@@ -449,8 +448,8 @@ impl ProvenanceNode {
 
         self.node_layer = layer_index;
 
-        for _ in other.args() {
-            self.arg_layers.push(layer_index);
+        if !other.args().is_empty() {
+            self.arg_layers = vec![layer_index; other.args().len()];
         }
 
         for key in other.attrs().keys() {
@@ -703,7 +702,45 @@ mod tests {
         let merged = loader.load_merged().unwrap();
         let config = merged.child("config").unwrap();
         let values = config.attr_values("name").unwrap();
-        assert_eq!(values.len(), 2);
+        assert_eq!(values, [crate::Value::String("two".to_string())]);
+    }
+
+    #[test]
+    fn default_typed_load_uses_later_layer_values() {
+        let loader = KdlLoader::new()
+            .add_input(LayerInput::text("base", "config name=\"base\""))
+            .add_input(LayerInput::text("override", "config name=\"override\""));
+
+        let loaded: TestConfig = loader.load().unwrap();
+        assert_eq!(loaded.name, "override");
+    }
+
+    #[test]
+    fn document_mode_accepts_multiple_merged_top_level_nodes() {
+        #[derive(Debug, PartialEq, Eq, Kdl)]
+        #[kdl(node = "config")]
+        struct DocumentConfig {
+            name: String,
+            count: i32,
+        }
+
+        let loader =
+            KdlLoader::new().add_input(LayerInput::text("document", "name \"demo\"\ncount 2\n"));
+        let config = ParseConfig {
+            root_mode: crate::RootMode::Document {
+                name: "config".to_string(),
+            },
+            ..ParseConfig::default()
+        };
+
+        let loaded: DocumentConfig = loader.load_with_config(&config).unwrap();
+        assert_eq!(
+            loaded,
+            DocumentConfig {
+                name: "demo".to_string(),
+                count: 2,
+            }
+        );
     }
 
     #[test]
@@ -758,5 +795,34 @@ mod tests {
         assert_eq!(name_winner.layer_id, "workspace");
         assert_eq!(name_winner.precedence, 2);
         assert_eq!(name_winner.tags, vec!["workspace".to_string()]);
+    }
+
+    #[test]
+    fn load_report_matches_layer_override_even_with_first_conflict_policy() {
+        let loader = KdlLoader::new()
+            .add_with_meta(
+                LayerInput::text("defaults", "config name=\"base\""),
+                LayerMeta::new("defaults").with_precedence(1),
+            )
+            .add_with_meta(
+                LayerInput::text("override", "config name=\"override\""),
+                LayerMeta::new("override").with_precedence(2),
+            );
+        let config = ParseConfig {
+            default_conflict: ConflictPolicy::First,
+            ..ParseConfig::default()
+        };
+
+        let loaded = loader
+            .load_with_config_and_report::<TestConfig>(&config)
+            .unwrap();
+        assert_eq!(loaded.value.name, "override");
+        let winner = loaded
+            .report
+            .winners
+            .iter()
+            .find(|winner| winner.kind == WinnerKind::Attr("name".to_string()))
+            .unwrap();
+        assert_eq!(winner.layer_id, "override");
     }
 }

@@ -1,7 +1,7 @@
 //! Container-level (struct/enum) attribute definitions.
 
 use super::types::{
-    BoolMode, ConflictPolicy, DefaultPlacement, FlagStyle, RenameStrategy, SelectorAst,
+    BoolMode, ConflictPolicy, DefaultPlacement, FieldOrder, FlagStyle, RenameStrategy, SelectorAst,
     ValidationRule,
 };
 
@@ -41,12 +41,16 @@ impl StructSchemaOverride {
 pub struct StructAttrs {
     /// Explicit node name override.
     pub node_name: Option<String>,
-    /// Whether `node` was specified without a value (use type name).
+    /// Whether node-name validation should fall back to the Rust type name.
     pub node_name_default: bool,
     /// Rename strategy for all fields.
     pub rename_all: RenameStrategy,
     /// Whether rename_all was explicitly set.
     pub rename_all_explicit: bool,
+    /// Ordering strategy for canonical field rendering.
+    pub field_order: FieldOrder,
+    /// Whether the field ordering strategy was explicitly set.
+    pub field_order_explicit: bool,
     /// Default field placement strategy.
     pub default_placement: Option<DefaultPlacement>,
     /// Default boolean parsing mode.
@@ -78,7 +82,7 @@ pub struct StructAttrs {
 }
 
 impl StructAttrs {
-    /// Get the resolved node name, using type name if `node` was specified without value.
+    /// Get the resolved node name, using the type name when explicitly requested.
     pub fn resolved_node_name(&self, type_name: &str) -> Option<String> {
         if let Some(name) = &self.node_name {
             Some(name.clone())

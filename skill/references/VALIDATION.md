@@ -2,7 +2,10 @@
 
 kdl-config validates field values at parse time. Add `#[kdl(validate(...))]` to any field and the generated `KdlDecode` implementation checks every rule after the value is decoded, collecting all constraint violations and returning them together.
 
-**Key behavior:** Validation **collects errors**. All field-level, count, func, and cross-field validation failures across all fields are accumulated into a single `KdlConfigError`. If multiple fields fail, you see every violation — not just the first. Structural errors (missing required fields, type mismatches) still short-circuit immediately since the field didn't decode at all.
+Validation collects field-level, count, function, and cross-field failures into
+one `KdlConfigError`. When several fields fail, the error reports every
+violation. Structural errors, such as missing required fields or type
+mismatches, stop decoding because the field value is unavailable.
 
 ## Quick Start
 
@@ -59,7 +62,7 @@ Similarly, `validate` inside `schema(validate(...))` merges with top-level `vali
 
 ### Numeric
 
-Apply to integer and float types: `i8` through `i128`, `u8` through `u128`, `f32`, `f64`, `isize`, `usize`. All comparisons operate on `f64` internally. NaN values are rejected with a clear error.
+Apply to supported integer and float field types: `i8` through `i128`, `u8` through `u64`, `f32`, `f64`, `isize`, `usize`. Scalar numeric rule thresholds are represented as `f64`; same-type cross-field comparisons use `PartialOrd` directly, avoiding integer precision loss. NaN values are rejected with a clear error. `u128` fields are rejected by the derive because KDL integer values are signed `i128`.
 
 | Rule | Example | Meaning | Boundary |
 | --- | --- | --- | --- |
@@ -76,7 +79,7 @@ Apply to integer and float types: `i8` through `i128`, `u8` through `u128`, `f32
 
 > **`multiple_of(0)` is an error.** Specifying a divisor of zero produces a runtime validation error (`"multiple_of divisor must not be zero"`).
 
-> **`bool` fields:** Validation rules on `bool` fields are silently ignored (no-op). Do not add numeric or string rules to bools.
+> **`bool` fields:** Numeric, string, and collection validation rules on `bool` fields are rejected at compile time.
 
 > **`PathBuf` fields:** Validated as a string via `to_string_lossy()`. String rules (`non_empty`, `max_len`, `ascii`, etc.) work on PathBuf.
 
@@ -99,7 +102,7 @@ Apply to `String` and `&str` fields (and `PathBuf` — see above).
 
 > **Byte length vs character count:** `min_len` / `max_len` / `len` measure `.len()` (byte length). `min_chars` / `max_chars` / `chars` measure `.chars().count()` (Unicode scalar count). For ASCII-only strings there is no difference. For multi-byte UTF-8 strings like `"héllo"` (5 chars, 6 bytes), the results diverge. Use `min_chars` / `max_chars` / `chars` when the constraint is about visible characters. Use `min_len` / `max_len` / `len` when the constraint is about storage size or wire format.
 
-> **`pattern` runtime behavior depends on features.** With the `regex` feature enabled (default), `pattern` performs runtime regex matching against the field value. Without the feature, `pattern` is schema metadata only. The regex is always recorded in the generated `KdlSchema` regardless of feature flags.
+> **`pattern` runtime behavior depends on features.** With the `regex` feature enabled (default), `pattern` performs runtime regex matching against the field value. Without the feature, decoding reports that pattern validation requires `regex`; it never silently accepts an unchecked value. The regex is always recorded in the generated `KdlSchema`.
 
 ### Collection
 
@@ -114,7 +117,7 @@ Using `min_items` or `max_items` on a non-collection field is a **compile-time e
 
 > **`BTreeMap` is not supported** by count validation. Only `Vec<T>`, `Option<Vec<T>>`, and `HashMap<K, V>` implement `KdlValidateCount`. If you need count validation on a `BTreeMap`, use a `func` validator.
 
-> **`Option<Vec<T>>` counts as 0 when `None`.** This means `min_items = 1` will reject `None` — use this deliberately or add `default` to ensure the field is always present.
+> **`Option<Vec<T>>` skips count validation when `None`.** `Some(values)` is validated normally, including an empty vector.
 
 ### Custom Function
 
@@ -217,7 +220,11 @@ membership item="gamma" allowed="alpha" allowed="beta" // error: "value must exi
 
 **Compile-time safety:** Referencing a field that doesn't exist is a compile-time error (the generated code references the field variable directly). Numeric comparison rules require both fields to be numeric types that implement `AsF64`.
 
-> **Agent note — floating-point tolerance:** `equal_to` and `not_equal_to` use a relative tolerance: `2 × f64::EPSILON × max(|a|, |b|, 1.0)`. This means two values that differ by less than about 2 ULP are considered equal. For typical config values (small integers, reasonable floats) this is invisible. For extremely large magnitudes the tolerance scales proportionally. `less_than`, `greater_than`, and their `_or_equal` variants use exact comparison with no tolerance.
+> **Floating-point tolerance:** `equal_to` and `not_equal_to` use the relative
+> tolerance `2 × f64::EPSILON × max(|a|, |b|, 1.0)`. Values that differ by less
+> than about two ULP are considered equal. The tolerance scales with magnitude.
+> `less_than`, `greater_than`, and their `_or_equal` variants use exact
+> comparison.
 
 **Option semantics for cross-field rules:** If either side of a cross-field rule is `Option<T>` and is `None`, the rule is **skipped entirely**. All four combinations are handled:
 - Both `None` -> skipped
@@ -342,7 +349,7 @@ error parsing ServerConfig at line 1, column 1: 3 validation errors:
 
 Validation rules are written into the generated `KdlSchema` metadata. Tools that consume schemas can display constraints, generate documentation, or perform static analysis.
 
-The `pattern` rule is always recorded in the schema. Runtime matching depends on the `regex` feature (enabled by default).
+The `pattern` rule is always recorded in the schema. Runtime matching requires the `regex` feature (enabled by default); without it, decode returns an explicit validation error.
 
 ## Choosing the Right Validation Layer
 

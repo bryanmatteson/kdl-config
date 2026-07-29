@@ -1,3 +1,24 @@
+//! Strongly typed KDL configuration with derive-based decoding, canonical
+//! rendering, validation, fragments, layered loading, and round-trip updates.
+//!
+//! Most consumers derive [`derive@KdlNode`] and call [`parse_str`]:
+//!
+//! ```
+//! use kdl_config::{KdlNode, parse_str};
+//!
+//! #[derive(Debug, KdlNode)]
+//! #[kdl(node = "server")]
+//! struct Server {
+//!     #[kdl(attr)]
+//!     host: String,
+//!     #[kdl(attr)]
+//!     port: u16,
+//! }
+//!
+//! let server: Server = parse_str(r#"server host="localhost" port=8080"#)?;
+//! assert_eq!(server.port, 8080);
+//! # Ok::<(), kdl_config::KdlConfigError>(())
+//! ```
 #![allow(clippy::result_large_err)]
 extern crate self as kdl_config;
 
@@ -26,11 +47,11 @@ pub mod types;
 pub mod validation;
 pub use kdl;
 
-pub use newtypes::{Duration, PositiveCount, Scalar, Weight};
+pub use newtypes::{Duration, Identifier, PositiveCount, Scalar, Weight};
 pub use validation::{
     AsF64, KdlContains, KdlSubsetOf, KdlValidate, KdlValidateCount, run_count_validations,
     run_cross_field_validation, run_exists_in_validation, run_field_validations,
-    run_func_validation, run_subset_of_validation,
+    run_func_validation, run_subset_of_validation, run_typed_cross_field_validation,
 };
 
 pub use config::{
@@ -48,8 +69,8 @@ pub use fragments::FragmentExpansion;
 pub use kdl::{KdlDocument, KdlEntry, KdlNode, KdlValue};
 pub use node_ext::{
     KdlNodeExt, arg_entry_index, attr_entry_indices, remove_attr_entries, remove_entry_indices,
-    remove_positional_entry, update_entry_value, update_or_insert_attr,
-    update_or_insert_positional,
+    remove_positional_entry, update_entry_from_value, update_entry_value, update_or_insert_attr,
+    update_or_insert_attr_value, update_or_insert_positional, update_or_insert_positional_value,
 };
 pub use node_path::NodePath;
 pub use parse::{parse_config, parse_config_with_config, parse_node, parse_node_with_config};
@@ -59,7 +80,7 @@ pub use render::{
     render_node, render_node_name, render_node_name_with_config, render_node_name_with_repr,
     render_node_name_with_repr_and_config, render_node_with_config, render_value,
     render_value_node, render_value_node_scalar, render_value_with_repr, replace_node_name,
-    set_kdl_node_name, set_kdl_node_name_with_config, value_node, value_to_kdl,
+    set_kdl_node_name, set_kdl_node_name_with_config, value_node, value_to_kdl, value_to_kdl_entry,
     value_to_kdl_values, write_indent,
 };
 pub use resolve::{decode_at, decode_at_with_config, node_at};
@@ -68,7 +89,9 @@ pub use round_trip::{
     parse_str_roundtrip_with_config,
 };
 pub use selector::{CollectMode, CollectionSpec, InjectOpt, SelectOpts, SelectSpec, SelectorAst};
-pub use types::{MergeModifierPolicy, Modifier, Node, NodeLocation as NodeLocationLegacy, Value};
+pub use types::{
+    FieldOrder, MergeModifierPolicy, Modifier, Node, NodeLocation as NodeLocationLegacy, Value,
+};
 
 /// Trait for decoding a typed configuration from a KDL Node.
 pub trait KdlDecode: Sized {
@@ -99,6 +122,20 @@ pub trait KdlRender {
 /// Trait for encoding a value into a new KDL Node (canonical rendering).
 pub trait KdlEncode {
     fn encode(&self, name: &str) -> KdlNode;
+}
+
+impl<T: KdlRender + ?Sized> KdlEncode for T {
+    fn encode(&self, name: &str) -> KdlNode {
+        let rendered = to_kdl(self, name);
+        let document = rendered
+            .parse::<KdlDocument>()
+            .expect("KdlRender produced invalid KDL");
+        document
+            .nodes()
+            .first()
+            .cloned()
+            .expect("KdlRender produced an empty document")
+    }
 }
 
 impl<T: KdlDecode> KdlDecode for Box<T> {
@@ -153,23 +190,29 @@ pub fn to_kdl_document_with_config<T: KdlRender>(
 /// dedent applied; never panics on unexpected shapes — if the wrapper is not
 /// found the input is returned trimmed with a trailing newline.
 fn strip_root_wrapper(wrapped: &str, name: &str) -> String {
-    let trimmed = wrapped.trim();
-    let prefix = format!("{name} {{");
-    let body = trimmed
-        .strip_prefix(&prefix)
-        .and_then(|s| s.strip_suffix('}'))
-        .unwrap_or(trimmed);
-
-    let mut out = String::with_capacity(body.len());
-    for line in body.lines() {
-        let dedented = line.strip_prefix("    ").unwrap_or(line);
-        if !dedented.is_empty() || !out.is_empty() {
-            out.push_str(dedented);
-            out.push('\n');
+    if let Ok(document) = wrapped.parse::<KdlDocument>()
+        && let Some(root) = document.nodes().first()
+        && root.base_name() == name
+        && let Some(children) = root.children()
+    {
+        let rendered = children.to_string();
+        let mut out = String::with_capacity(rendered.len());
+        for line in rendered.lines() {
+            let dedented = line.strip_prefix("    ").unwrap_or(line);
+            if !dedented.is_empty() || !out.is_empty() {
+                out.push_str(dedented);
+                out.push('\n');
+            }
         }
+        let result = out.trim().to_string();
+        return if result.is_empty() {
+            result
+        } else {
+            result + "\n"
+        };
     }
 
-    let result = out.trim().to_string();
+    let result = wrapped.trim().to_string();
     if result.is_empty() {
         result
     } else {
@@ -311,10 +354,10 @@ pub fn parse_file_with_config<T: KdlDecode>(
     })?;
     let mut effective_config = config.clone();
     effective_config.expand_fragments &= T::EXPAND_FRAGMENTS;
-    let mut doc: KdlDocument = contents
-        .parse()
-        .map_err(|e: kdl::KdlError| KdlConfigError::from_kdl_parse_error("KDL Document", e))?;
-    let source = Source::new(contents.clone());
+    let mut doc: KdlDocument = contents.parse().map_err(|e: kdl::KdlError| {
+        KdlConfigError::from_kdl_parse_error("KDL Document", e).with_source_path(path)
+    })?;
+    let source = Source::with_path(contents.clone(), path);
     preprocess_document(&mut doc, &effective_config, Some(&source), Some(path))?;
     decode_preprocessed_document::<T>(doc, &effective_config, &source)
 }

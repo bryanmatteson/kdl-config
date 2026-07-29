@@ -2,9 +2,14 @@
     name                 = "kdl-config-derive"
     version.workspace    = true
     edition.workspace    = true
+    rust-version.workspace = true
     authors.workspace    = true
     license.workspace    = true
     repository.workspace = true
+    homepage.workspace   = true
+    readme.workspace     = true
+    keywords.workspace   = true
+    categories.workspace = true
     description          = "Derive macros for kdl-config, enabling strongly-typed KDL parsing."
 
 [lib]
@@ -18,3 +23,6 @@
 [dev-dependencies]
     trybuild             = "1"
     kdl-config.workspace = true
+
+[lints]
+workspace = true

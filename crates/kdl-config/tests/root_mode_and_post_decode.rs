@@ -1,4 +1,6 @@
-use kdl_config::{ParseConfig, RootMode, parse_str, parse_str_with_config, to_kdl, to_kdl_document};
+use kdl_config::{
+    ParseConfig, RootMode, parse_str, parse_str_with_config, to_kdl, to_kdl_document,
+};
 
 #[derive(Debug, PartialEq, kdl_config::KdlNode)]
 #[kdl(node = "config")]
@@ -149,6 +151,19 @@ fn to_kdl_document_strips_outer_wrapper() {
     assert!(flat.contains("value 3"));
     // Trailing newline contract.
     assert!(flat.ends_with('\n'));
+}
+
+#[test]
+fn to_kdl_document_strips_quoted_outer_wrapper() {
+    let value = FlatDocConfig {
+        name: NameNode {
+            value: "alpha".to_string(),
+        },
+        count: CountNode { value: 3 },
+    };
+    let flat = to_kdl_document(&value, "my config");
+    assert!(!flat.contains("\"my config\""));
+    assert!(flat.contains("value \"alpha\""));
 }
 
 #[test]

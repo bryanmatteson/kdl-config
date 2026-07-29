@@ -3,6 +3,9 @@ use crate::config::ParseConfig;
 use crate::node_ext::KdlNodeExt;
 use crate::node_path::NodePath;
 use crate::types::NodeLocation;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct LineIndex {
@@ -32,6 +35,7 @@ impl LineIndex {
         };
         let line_start = self.line_starts.get(line_idx).copied().unwrap_or(0);
         NodeLocation {
+            source: None,
             line: line_idx + 1,
             column: offset.saturating_sub(line_start) + 1,
         }
@@ -42,16 +46,46 @@ impl LineIndex {
 pub struct Source {
     pub text: String,
     index: LineIndex,
+    path: Option<PathBuf>,
+    virtual_locations: RefCell<HashMap<usize, NodeLocation>>,
+    next_virtual_offset: Cell<usize>,
 }
 
 impl Source {
     pub fn new(text: String) -> Self {
+        Self::with_optional_path(text, None)
+    }
+
+    pub fn with_path(text: String, path: impl AsRef<Path>) -> Self {
+        Self::with_optional_path(text, Some(path.as_ref().to_path_buf()))
+    }
+
+    fn with_optional_path(text: String, path: Option<PathBuf>) -> Self {
         let index = LineIndex::new(&text);
-        Self { text, index }
+        let next_virtual_offset = Cell::new(text.len().saturating_add(1));
+        Self {
+            text,
+            index,
+            path,
+            virtual_locations: RefCell::new(HashMap::new()),
+            next_virtual_offset,
+        }
     }
 
     pub fn location(&self, offset: usize) -> NodeLocation {
-        self.index.location(offset)
+        if let Some(location) = self.virtual_locations.borrow().get(&offset) {
+            return location.clone();
+        }
+        let mut location = self.index.location(offset);
+        location.source = self.path.clone();
+        location
+    }
+
+    pub(crate) fn register_location(&self, location: NodeLocation) -> usize {
+        let offset = self.next_virtual_offset.get();
+        self.next_virtual_offset.set(offset.saturating_add(1));
+        self.virtual_locations.borrow_mut().insert(offset, location);
+        offset
     }
 }
 
@@ -114,6 +148,26 @@ impl<'a> DecodeContext<'a> {
             root_path: self.root_path.clone(),
             allow_any_name: self.allow_any_name,
         }
+    }
+
+    /// Descend to the child at `child_index`, recording the index among
+    /// siblings with the same node name.
+    ///
+    /// KDL paths use name-local indexes (`task[1]` means the second `task`),
+    /// not the child's absolute position among unrelated siblings.
+    pub fn with_child_at(&self, parent: &KdlNode, child_index: usize) -> Self {
+        let Some(children) = parent.children() else {
+            return self.clone();
+        };
+        let Some(child) = children.nodes().get(child_index) else {
+            return self.clone();
+        };
+        let name = child.name_str();
+        let same_name_index = children.nodes()[..child_index]
+            .iter()
+            .filter(|sibling| sibling.name_str() == name)
+            .count();
+        self.with_child(name, same_name_index)
     }
 
     pub fn with_path(&self, path: NodePath) -> Self {

@@ -433,7 +433,7 @@ fn test_schema_overrides() {
         .props
         .get("title")
         .expect("missing title prop");
-    assert_eq!(title_prop.required, false);
+    assert!(!title_prop.required);
     assert_eq!(title_prop.description.as_deref(), Some("Title"));
 
     assert!(!config_schema.props.contains_key("ignored"));

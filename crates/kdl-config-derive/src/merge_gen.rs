@@ -2,19 +2,14 @@ use proc_macro2::TokenStream;
 use quote::quote;
 use syn::{Data, DeriveInput, Field, Fields, LitStr};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 enum MergePolicy {
+    #[default]
     Deep,
     Keep,
     Replace,
     Append,
     Func(String),
-}
-
-impl Default for MergePolicy {
-    fn default() -> Self {
-        Self::Deep
-    }
 }
 
 pub fn generate_kdl_merge_impl(input: &DeriveInput) -> syn::Result<TokenStream> {

@@ -3,14 +3,23 @@
     resolver = "2"
 
 [workspace.package]
-    version     = "0.3.0"
+    version     = "0.4.0"
     edition     = "2024"
+    rust-version = "1.88"
     authors     = ["Bryan"]
     license     = "MIT"
     repository  = "https://github.com/bryanmatteson/kdl-config"
+    homepage    = "https://github.com/bryanmatteson/kdl-config"
+    documentation = "https://docs.rs/kdl-config"
+    readme      = "README.md"
+    keywords    = ["config", "kdl", "derive", "serialization"]
+    categories  = ["config", "parser-implementations"]
     description = "Strongly-typed configuration derived from KDL documents"
 
 [workspace.dependencies]
-    kdl               = "6.5.0"
-    kdl-config-derive = { version = "0.3.0", path = "crates/kdl-config-derive" }
+    kdl               = "=6.5.0"
+    kdl-config-derive = { version = "0.4.0", path = "crates/kdl-config-derive" }
     kdl-config        = { path = "crates/kdl-config" }
+
+[workspace.lints.clippy]
+result_large_err = "allow"

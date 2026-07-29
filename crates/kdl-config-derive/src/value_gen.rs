@@ -24,10 +24,10 @@ fn parse_enum_attrs(attrs: &[syn::Attribute]) -> syn::Result<EnumAttrs> {
         }
         attr.parse_nested_meta(|meta| apply_value_enum_meta(meta, &mut result))?;
     }
-    if !result.rename_all_explicit {
-        if let Some(rename_all) = serde_rename_all_from_attrs(attrs)? {
-            result.rename_all = rename_all;
-        }
+    if !result.rename_all_explicit
+        && let Some(rename_all) = serde_rename_all_from_attrs(attrs)?
+    {
+        result.rename_all = rename_all;
     }
     Ok(result)
 }
@@ -100,10 +100,10 @@ fn parse_variant_attrs(attrs: &[syn::Attribute]) -> syn::Result<VariantAttrs> {
         }
         attr.parse_nested_meta(|meta| apply_value_variant_meta(meta, &mut result))?;
     }
-    if result.name.is_none() {
-        if let Some(rename) = serde_rename_from_attrs(attrs)? {
-            result.name = Some(rename);
-        }
+    if result.name.is_none()
+        && let Some(rename) = serde_rename_from_attrs(attrs)?
+    {
+        result.name = Some(rename);
     }
     Ok(result)
 }

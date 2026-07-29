@@ -177,13 +177,13 @@ impl FieldInfo {
             ));
         }
 
-        if let Some((pos, neg)) = &attrs.placement.flag {
-            if pos.is_some() ^ neg.is_some() {
-                return Err(syn::Error::new(
-                    err_span,
-                    "flag override requires both flag and neg_flag",
-                ));
-            }
+        if let Some((pos, neg)) = &attrs.placement.flag
+            && pos.is_some() ^ neg.is_some()
+        {
+            return Err(syn::Error::new(
+                err_span,
+                "flag override requires both flag and neg_flag",
+            ));
         }
 
         let required = match attrs.required {
@@ -258,6 +258,12 @@ impl FieldInfo {
         kdl_key: String,
         attrs: FieldAttrs,
     ) -> syn::Result<Option<Self>> {
+        if contains_unsupported_numeric_type(&ty) {
+            return Err(syn::Error::new(
+                attrs.span,
+                "u128 fields are unsupported because KDL integers cannot represent the full u128 range",
+            ));
+        }
         let is_optional = is_option_type(&ty);
         let is_vec = is_vec_type(&ty);
         let is_option_vec =
@@ -453,10 +459,7 @@ impl FieldInfo {
                 ));
             }
             if attrs.tag_attr.is_none() && !attrs.hoist_attrs.is_empty() {
-                return Err(syn::Error::new(
-                    err_span,
-                    "hoist_attrs requires tag_attr",
-                ));
+                return Err(syn::Error::new(err_span, "hoist_attrs requires tag_attr"));
             }
         }
 
@@ -613,13 +616,13 @@ impl FieldInfo {
         }
 
         // Flag override validation
-        if let Some((pos, neg)) = &attrs.placement.flag {
-            if pos.is_some() ^ neg.is_some() {
-                return Err(syn::Error::new(
-                    err_span,
-                    "flag override requires both flag and neg_flag",
-                ));
-            }
+        if let Some((pos, neg)) = &attrs.placement.flag
+            && pos.is_some() ^ neg.is_some()
+        {
+            return Err(syn::Error::new(
+                err_span,
+                "flag override requires both flag and neg_flag",
+            ));
         }
 
         // Append conflict requires Vec

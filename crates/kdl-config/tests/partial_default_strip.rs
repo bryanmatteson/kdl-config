@@ -9,6 +9,7 @@ fn default_n() -> u32 {
     42
 }
 
+#[allow(clippy::ptr_arg)]
 fn is_empty_string(s: &String) -> bool {
     s.is_empty()
 }
@@ -50,7 +51,7 @@ struct Item {
 }
 
 // A `children` Vec is a *required* node unless `default` makes it optional.
-// `default` must therefore be KEPT on the (non-Option) mirror field — stripping
+// `default` must remain on the non-Option mirror field because stripping
 // it would make every layer require the list (regression: ConfigPartial's
 // `builds_raw`/`build` became `MissingRequired`).
 #[derive(Clone, Default, Debug, PartialEq, Kdl, KdlMerge, KdlPartial)]

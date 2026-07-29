@@ -1,10 +1,10 @@
-# First-Principles KDL Style Guide
+# KDL Style Guide
 
 Use this reference when designing a new KDL surface, canonicalizing an existing one, or reviewing whether a config language feels deliberate instead of parser-shaped.
 
 ## Core Idea
 
-Design the language, not the parser. A good config should look like it was authored by a human with intent:
+Treat the configuration as a language with a consistent authored form:
 
 - Give each node a clear role.
 - Make similar concepts look similar.
@@ -103,7 +103,7 @@ Use a block when the concept has subgroups, repeated structured entries, or mate
 
 ### 5. Use repeated args for simple lists
 
-When the data is just a list, use repeated arguments:
+For a plain list, use repeated arguments:
 
 ```kdl
 exclude "**/.git" "**/target"

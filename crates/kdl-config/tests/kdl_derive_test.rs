@@ -61,6 +61,7 @@ fn kdl_derive_union_schema_only_compiles() {
     let _ = <OnlySchema as kdl_config::schema::KdlSchema>::schema_ref();
 }
 
+#[allow(clippy::ptr_arg)]
 fn ensure_non_empty(value: &String) -> Result<(), String> {
     if value.trim().is_empty() {
         Err("value must not be empty".to_string())

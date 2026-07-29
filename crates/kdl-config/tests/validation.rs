@@ -135,6 +135,27 @@ fn cross_field_less_than_fails_when_greater() {
     assert!(msg.contains("must be less than"), "got: {msg}");
 }
 
+#[derive(Debug, PartialEq, kdl_config::KdlNode)]
+#[kdl(node = "precise_limits")]
+struct PreciseIntegerLimits {
+    #[kdl(validate(less_than = "max_val"))]
+    min_val: i64,
+    max_val: i64,
+}
+
+#[test]
+fn cross_field_integer_comparisons_do_not_lose_precision() {
+    let cfg: PreciseIntegerLimits =
+        parse_str("precise_limits min_val=9007199254740992 max_val=9007199254740993").unwrap();
+    assert_eq!(cfg.min_val, 9_007_199_254_740_992);
+}
+
+#[test]
+fn cross_field_nan_is_rejected_as_incomparable() {
+    let err = parse_str::<LimitsConfig>("limits min_val=#nan max_val=1.0").unwrap_err();
+    assert!(err.to_string().contains("cannot be compared"));
+}
+
 fn validate_even(val: &i32) -> Result<(), String> {
     if val % 2 != 0 {
         Err(format!("{} is not even", val))
@@ -207,6 +228,53 @@ fn optional_some_invalid_fails() {
     let err = parse_str::<OptionalValidation>("optional_test score=200").unwrap_err();
     let msg = err.to_string();
     assert!(msg.contains("exceeds maximum"), "got: {msg}");
+}
+
+fn validate_optional_even(value: &i32) -> Result<(), String> {
+    validate_even(value)
+}
+
+#[derive(Debug, PartialEq, kdl_config::KdlNode)]
+#[kdl(node = "optional_func")]
+struct OptionalFuncValidation {
+    #[kdl(validate(func = "validate_optional_even"))]
+    value: Option<i32>,
+}
+
+#[test]
+fn optional_func_validation_skips_none_and_validates_inner_value() {
+    assert_eq!(
+        parse_str::<OptionalFuncValidation>("optional_func")
+            .unwrap()
+            .value,
+        None
+    );
+    assert!(
+        parse_str::<OptionalFuncValidation>("optional_func value=3")
+            .unwrap_err()
+            .to_string()
+            .contains("not even")
+    );
+}
+
+#[derive(Debug, PartialEq, kdl_config::KdlNode)]
+#[kdl(node = "optional_items")]
+struct OptionalItemsValidation {
+    #[kdl(children, name = "item", validate(min_items = 1))]
+    items: Option<Vec<StringValue>>,
+}
+
+#[derive(Debug, PartialEq, kdl_config::Kdl)]
+#[kdl(node = "item")]
+struct StringValue {
+    #[kdl(value)]
+    value: String,
+}
+
+#[test]
+fn optional_collection_count_validation_skips_none() {
+    let parsed = parse_str::<OptionalItemsValidation>("optional_items").unwrap();
+    assert_eq!(parsed.items, None);
 }
 
 // --- Cross-field with Option ---
@@ -888,6 +956,25 @@ mod pattern_tests {
     }
 }
 
+#[cfg(not(feature = "regex"))]
+#[test]
+fn pattern_without_regex_is_an_explicit_error() {
+    #[derive(Debug, PartialEq, kdl_config::KdlNode)]
+    #[kdl(node = "pat")]
+    struct PatternValidation {
+        #[kdl(validate(pattern = "^[a-z]+$"))]
+        val: String,
+    }
+
+    let error = kdl_config::parse_str::<PatternValidation>(r#"pat val="hello""#)
+        .expect_err("pattern validation cannot run without regex");
+    assert!(
+        error
+            .to_string()
+            .contains("pattern validation requires the `regex` feature")
+    );
+}
+
 // ==========================================================================
 // Boundary value tests
 // ==========================================================================
@@ -1025,7 +1112,8 @@ fn field_and_cross_field_errors_combined() {
 
 #[test]
 fn field_level_and_cross_field_errors_combined() {
-    // a=5 fails min=10 (field-level), a=5 < b=3 ALSO fails less_than (cross-field), b=3 passes max=50
+    // a=5 fails min=10 (field-level), a=5 < b=3 fails less_than
+    // (cross-field), and b=3 passes max=50.
     // So we expect 2 errors: a's min failure + a's less_than failure
     let err = parse_str::<CombinedValidation>("combo a=5 b=3").unwrap_err();
     let msg = err.to_string();
@@ -1074,8 +1162,8 @@ fn per_field_validation_errors_have_individual_locations() {
             );
         }
         // The two errors are for fields 'a' and 'b' which are at different column offsets
-        let loc_a = inner[0].location.unwrap();
-        let loc_b = inner[1].location.unwrap();
+        let loc_a = inner[0].location.as_ref().unwrap();
+        let loc_b = inner[1].location.as_ref().unwrap();
         // 'a' appears before 'b' in the input, so it should have a smaller column
         assert!(
             loc_a.column < loc_b.column,

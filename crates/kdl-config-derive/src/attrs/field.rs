@@ -253,15 +253,17 @@ impl RawFieldAttrs {
     /// Convert raw parsed attributes to processed form.
     pub fn into_field_attrs(mut self, span: Span) -> syn::Result<FieldAttrs> {
         // Build placement
-        let mut placement = FieldPlacement::default();
-        placement.attr = self.attr;
-        placement.keyed = self.keyed;
-        placement.value = self.value;
-        placement.child = self.child;
-        placement.children = self.children;
-        placement.children_any = self.children_any || self.choice;
-        placement.registry = self.registry;
-        placement.modifier = self.modifier;
+        let mut placement = FieldPlacement {
+            attr: self.attr,
+            keyed: self.keyed,
+            value: self.value,
+            child: self.child,
+            children: self.children,
+            children_any: self.children_any || self.choice,
+            registry: self.registry,
+            modifier: self.modifier,
+            ..FieldPlacement::default()
+        };
 
         // Handle positional
         match self.positional {
@@ -388,16 +390,16 @@ impl RawFieldAttrs {
             }
         }
 
-        if let Some(spec) = select.as_ref() {
-            if let Some(InjectOpt::Implicit) = spec.opts.inject {
-                match spec.selector {
-                    SelectorAst::Attr(ref name) if name == "name" => {}
-                    _ => {
-                        return Err(syn::Error::new(
-                            span,
-                            "inject (implicit) is only valid with select(attr(\"name\"), ...)",
-                        ));
-                    }
+        if let Some(spec) = select.as_ref()
+            && let Some(InjectOpt::Implicit) = spec.opts.inject
+        {
+            match spec.selector {
+                SelectorAst::Attr(ref name) if name == "name" => {}
+                _ => {
+                    return Err(syn::Error::new(
+                        span,
+                        "inject (implicit) is only valid with select(attr(\"name\"), ...)",
+                    ));
                 }
             }
         }

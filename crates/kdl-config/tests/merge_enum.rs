@@ -1,5 +1,5 @@
-use kdl_config::merge::DeepMerge;
 use kdl_config::KdlMerge;
+use kdl_config::merge::DeepMerge;
 
 #[derive(Clone, PartialEq, Debug, KdlMerge)]
 enum Mode {

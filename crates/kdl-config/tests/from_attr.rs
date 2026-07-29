@@ -38,7 +38,7 @@ impl TryFrom<i64> for Port {
     type Error = String;
 
     fn try_from(value: i64) -> Result<Self, Self::Error> {
-        if value >= 1 && value <= 65535 {
+        if (1..=65535).contains(&value) {
             Ok(Port(value as u16))
         } else {
             Err(format!("port out of range: {value}"))

@@ -659,7 +659,7 @@ fn deny_unknown_rejects_extra_args() {
 
 #[test]
 fn deny_unknown_suggests_similar_attr() {
-    // Provide the required `name` correctly, add a typo'd extra attr
+    // Provide the required `name` and add a misspelled extra attribute.
     let err =
         parse_named::<DenyUnknownConfig>("config name=\"ok\" naem=\"oops\"", "config").unwrap_err();
     let msg = err.to_string();

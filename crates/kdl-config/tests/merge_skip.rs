@@ -1,5 +1,5 @@
-use kdl_config::merge::DeepMerge;
 use kdl_config::KdlMerge;
+use kdl_config::merge::DeepMerge;
 
 // Intentionally does NOT implement DeepMerge: a `#[kdl(skip)]` field must not
 // require it, because skip fields are kept (self) on merge.

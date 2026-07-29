@@ -1,0 +1,5 @@
+error: invalid sort value, expected one of: canonical, declaration, lexicographical
+ --> tests/ui/invalid_sort.rs:4:14
+  |
+4 | #[kdl(sort = "random")]
+  |              ^^^^^^^^

@@ -7,24 +7,27 @@ description: Author, review, and explain KDL configuration and Rust derive mappi
 
 ## Overview
 
-Design KDL as a language, not a parser artifact. Produce shapes that are mechanically correct, easy to scan, stable to render, and hard to misuse.
+Treat KDL as a user-facing language. Prefer shapes that are mechanically
+correct, readable, stable to render, and difficult to misuse.
 
-Use this skill to work with the `kdl-config` crate as a **typed KDL ↔ Rust mapping system**, not just a list of derive attributes.
+This skill covers the crate's typed mapping between KDL and Rust, including its
+derive attributes and the design choices they support.
 
-The goal is to help an agent:
+Use it to:
 
 - understand what KDL shape a Rust type expects,
 - produce correct and idiomatic KDL from Rust derives,
 - explain why a field belongs in attributes, positional args, value children, or child nodes,
 - reason about booleans, conflicts, defaults, registries, selectors, fragments, rendering, and validation,
 - use `from` / `try_from` correctly for domain types,
-- and keep authored KDL canonical, stable, and human-readable.
+- keep authored KDL canonical, stable, and readable.
 
 Use these source documents together:
 
 - Read [SPEC.md](references/SPEC.md) for the behavioral contract: derives, attributes, placement, selectors, conflicts, booleans, merge, partials, fragments, schema, and validation.
 - Read [GUIDE.md](references/GUIDE.md) for authoritative crate-specific guidance, examples, caveats, and practical authoring patterns.
-- Read [STYLE.md](references/STYLE.md) when designing or reviewing the *language shape* of a KDL surface, not just its mechanical correctness.
+- Read [STYLE.md](references/STYLE.md) when designing or reviewing the language
+  shape of a KDL surface in addition to its mechanical correctness.
 - Read [VALIDATION.md](references/VALIDATION.md) for validation rules and behavior.
 
 Keep this skill aligned with those files when the crate evolves.
@@ -176,7 +179,8 @@ struct ProviderConfig {
 provider "openai" model="gpt-4.1"
 ```
 
-Do **not** use positional args just because they are shorter. Keep operational meaning keyed.
+Reserve positional arguments for values with natural positional meaning. Keep
+operational settings keyed.
 
 ### 4. Use keyed attributes for operational semantics
 
@@ -291,11 +295,12 @@ config {
 
 ### `Kdl`
 
-Use the unified derive unless explicitness matters. It auto-selects behavior based on the type shape and attributes. This is usually the best user-facing derive because it keeps examples simpler. fileciteturn0file0L7-L15
+Use the unified derive unless explicitness matters. It defaults structs and enums to node mode; select value or choice mode explicitly with `#[kdl(value)]` or `#[kdl(choice)]`. This is usually the best user-facing derive because it keeps examples simpler.
 
 ### `KdlNode`
 
-Use for structs and tagged enums that map to KDL nodes. It generates decode, render, update, and schema behavior. Use it when you want the type to be a node, full stop. fileciteturn0file0L7-L15
+Use for structs and tagged enums that map to KDL nodes. It generates decode,
+render, update, and schema behavior for node-shaped types.
 
 ### `KdlValue`
 
@@ -303,7 +308,7 @@ Use for value-mode types:
 - unit enums that map to scalar values,
 - newtype structs that should behave like scalar values.
 
-This is ideal when the type is semantically richer than a plain scalar but should still behave like one in KDL.
+Use this when a type has domain meaning but should behave like a scalar in KDL.
 
 ```rust
 #[derive(KdlValue)]
@@ -322,7 +327,8 @@ config log-level="warning"
 
 ### `KdlChoice`
 
-Use when the **node name** selects the variant. This is ideal for heterogeneous child lists.
+Use this when the node name selects the variant, including heterogeneous child
+lists.
 
 ```rust
 #[derive(KdlChoice)]
@@ -632,7 +638,7 @@ Typical use cases:
 - `Arc<str>` wrappers
 - semantic IDs
 - cheap representation changes
-- “this is just a domain label, not a validation boundary”
+- domain labels that do not introduce a validation boundary
 
 Example:
 
@@ -859,35 +865,53 @@ Schema overrides should refine clarity, not contradict actual parse behavior.
 
 The following rules define the expected canonical authoring and explanation style for `kdl-config` surfaces.
 
-1. A skill user or agent **MUST** identify the canonical rendered form of a type before presenting examples, recommendations, or generated KDL.
-2. Public, user-authored KDL surfaces **SHOULD** use `rename_all = "kebab-case"` unless another naming convention is an intentional part of the language design.
-3. Positional arguments **MUST** be used for identity, subject, or other naturally positional concepts, and **MUST NOT** be used merely because they are shorter than keyed attributes.
-4. Keyed attributes **SHOULD** be used for operational semantics such as paths, URLs, models, backends, modes, thresholds, limits, and similar configuration values.
-5. Child groups **SHOULD** be used when settings are conceptually related, configured together, share a namespace or prefix, or are likely to grow.
-6. Repeated positional values or repeated value-node args **SHOULD** be used for simple scalar lists.
-7. Repeated child nodes **MUST** be used for repeated structured entries whose elements carry their own fields or internal structure.
-8. When parsing accepts multiple compatible source shapes, rendering **MUST** normalize to a single canonical form. `render = ...` **SHOULD** be used whenever necessary to enforce that normalization.
-9. Aliases **MAY** be accepted for compatibility or migration, but aliases **MUST NOT** be presented as equal-status authoring forms. Exactly one rendered name **MUST** be treated as canonical.
-10. `deny_unknown` **SHOULD** be enabled on strict user-authored config surfaces where typo detection is part of the intended UX.
-11. When selector-based extraction leaves otherwise unknown key material on a node, the selector **SHOULD** use `consume` unless preserving that material is explicitly required by the inner type.
-12. Public config types **SHOULD** prefer explicit field placement annotations over reliance on exhaustive placement.
-13. Exhaustive placement **MAY** be used as an acceptance mechanism, but it **MUST NOT** be presented as justification for teaching multiple equal-status authored forms.
-14. Explanations and generated examples **MUST** present the canonical authored form first. Alternate accepted forms **MAY** be mentioned only for compatibility, migration, or debugging purposes.
+1. Identify a type's canonical rendered form before presenting examples,
+   recommendations, or generated KDL.
+2. Use `rename_all = "kebab-case"` for public, user-authored KDL unless another
+   naming convention is an intentional part of the language.
+3. Use positional arguments for identity, subject, or another naturally
+   positional concept. Do not use them solely for brevity.
+4. Use keyed attributes for operational settings such as paths, URLs, models,
+   backends, modes, thresholds, and limits.
+5. Use child groups for settings that are conceptually related, configured
+   together, share a namespace, or are likely to grow.
+6. Use repeated positional values or repeated value-node arguments for simple
+   scalar lists.
+7. Use repeated child nodes for structured entries with their own fields.
+8. When parsing accepts several compatible shapes, render one canonical form.
+   Set `render = ...` where needed to enforce that normalization.
+9. Accept aliases for compatibility or migration, but present one rendered name
+   as canonical.
+10. Enable `deny_unknown` where typo detection is part of a strict,
+    user-authored interface.
+11. Use `consume` when selector-based extraction would otherwise leave unknown
+    key material, unless the inner type needs to preserve it.
+12. Prefer explicit field placement on public config types.
+13. Exhaustive placement may broaden accepted input, but it does not define
+    several equal-status authored forms.
+14. Present the canonical authored form first. Mention alternate accepted forms
+    only for compatibility, migration, or debugging.
 
-## Non-Conforming Patterns
+## Patterns to Avoid
 
-The following patterns are non-conforming for canonical documentation, generated examples, or agent guidance.
+Avoid these patterns in canonical documentation, generated examples, and agent
+guidance:
 
-1. An agent **MUST NOT** present every parse-accepted shape as though it were an equal-status authored form.
-2. An agent **MUST NOT** recommend positional arguments for operational meaning solely because positional syntax is shorter.
-3. A design **MUST NOT** flatten concepts that materially deserve their own visible child node or namespace.
-4. A boolean field **MUST NOT** use `presence-only` semantics when the language needs an explicit and teachable false state.
-5. A field **MUST NOT** use `append` conflict behavior unless the field type is a `Vec<T>` or another append-compatible collection explicitly supported by the crate.
-6. A design **SHOULD NOT** use `registry` when `children_map` more accurately models the intended key source or language shape.
-7. Aliases **MUST NOT** be documented or emitted as stylistic alternatives to the canonical name. They are compatibility mechanisms only.
-8. A field using `from` or `try_from` **MUST** satisfy both decode-side and render-side conversion requirements. An agent **MUST NOT** recommend these attributes without accounting for round-trip behavior.
-9. Generated or recommended KDL **MUST NOT** look like a serializer dump when a clearer human-authored shape is available.
-10. A public config language **SHOULD NOT** rely on exhaustive placement without also defining and documenting a single canonical rendered form.
+1. Presenting every accepted shape as an equal-status authored form.
+2. Giving operational settings positional placement solely for brevity.
+3. Flattening a concept that needs a visible child node or namespace.
+4. Using `presence-only` when the language needs an explicit false state.
+5. Using `append` unless the field is a `Vec<T>` or another supported
+   append-compatible collection.
+6. Using `registry` when `children_map` better represents the intended key
+   source or language shape.
+7. Presenting aliases as stylistic alternatives to the canonical name.
+8. Recommending `from` or `try_from` without accounting for both decode-side and
+   render-side conversion.
+9. Generating KDL that resembles a serializer dump when a clearer authored
+   shape is available.
+10. Relying on exhaustive placement without defining and documenting one
+    canonical rendered form.
 
 ## Response Style
 

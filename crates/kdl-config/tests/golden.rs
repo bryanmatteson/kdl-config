@@ -22,6 +22,7 @@ fn default_retry_limit() -> i64 {
     3
 }
 
+#[allow(clippy::ptr_arg)]
 fn is_empty_string(value: &String) -> bool {
     value.is_empty()
 }

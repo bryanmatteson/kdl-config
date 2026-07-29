@@ -113,8 +113,12 @@ pub fn generate_parse_impl(
     let alias_pairs: Vec<(String, String)> = alias_to_key.into_iter().collect();
     let mut attr_claims: BTreeMap<String, String> = BTreeMap::new();
     for field in fields.iter().filter(|f| !f.is_skipped) {
-        if matches!(field_kind(field), FieldKind::ValueScalar | FieldKind::ValueVec) {
-            for key in std::iter::once(field.kdl_key.clone()).chain(field.kdl_aliases.iter().cloned())
+        if matches!(
+            field_kind(field),
+            FieldKind::ValueScalar | FieldKind::ValueVec
+        ) {
+            for key in
+                std::iter::once(field.kdl_key.clone()).chain(field.kdl_aliases.iter().cloned())
             {
                 match attr_claims.get(&key) {
                     Some(existing) if existing != &field.kdl_key => {
@@ -221,7 +225,7 @@ pub fn generate_parse_impl(
                 })();
 
                 result.map_err(|err| {
-                    err.with_context(ctx.source, ctx.path.as_ref(), Some(node.span().offset()))
+                    err.with_node_context(ctx.source, ctx.path.as_ref(), node)
                 })
             }
         }
@@ -390,7 +394,7 @@ fn generate_field_overrides(field: &FieldInfo) -> TokenStream {
             quote! { Some(::kdl_config::ConflictPolicy::Append) }
         }
         None if field.is_vec || field.is_option_vec => {
-            // Vec fields default to append — erroring on multiple sources is rarely useful
+            // Vec fields default to append because multiple sources form one collection.
             quote! { Some(::kdl_config::ConflictPolicy::Append) }
         }
         None => quote! { None },
@@ -1696,7 +1700,11 @@ fn generate_node_parser(
     };
     let tagged_child_prep = if tagged_child {
         let tag_attr = field.tag_attr.as_ref().map(|value| quote! { #value });
-        let hoist_attrs: Vec<TokenStream> = field.hoist_attrs.iter().map(|value| quote! { #value }).collect();
+        let hoist_attrs: Vec<TokenStream> = field
+            .hoist_attrs
+            .iter()
+            .map(|value| quote! { #value })
+            .collect();
         let inject_tag = if let Some(tag_attr) = tag_attr {
             quote! {
                 if node.attr_values(#tag_attr).is_none() && #child_ident.attr_values(#tag_attr).is_some() {
@@ -1785,7 +1793,7 @@ fn generate_node_parser(
     let explicit_child_loop = if field.placement.children_any {
         quote! {
             for (child_index, #child_ident) in node.iter_children().enumerate() {
-                let child_ctx = ctx.with_child(#child_ident.name_str(), child_index);
+                let child_ctx = ctx.with_child_at(node, child_index);
                 #tagged_child_prep
                 #inject_prep
                 let v = <#value_ty as ::kdl_config::KdlDecode>::decode(#decode_target, &child_ctx)?;
@@ -1802,7 +1810,7 @@ fn generate_node_parser(
             }
         }
     } else {
-        let synthetic_child = if tagged_child {
+        if tagged_child {
             quote! {
                 let mut __kdl_seen_matching_child = false;
             for (child_index, #child_ident) in node.iter_children().enumerate() {
@@ -1810,7 +1818,7 @@ fn generate_node_parser(
                     continue;
                 }
                 __kdl_seen_matching_child = true;
-                let child_ctx = ctx.with_child(#child_ident.name_str(), child_index);
+                let child_ctx = ctx.with_child_at(node, child_index);
                 #tagged_child_prep
                 #inject_prep
                 let v = <#value_ty as ::kdl_config::KdlDecode>::decode(#decode_target, &child_ctx)?;
@@ -1849,7 +1857,7 @@ fn generate_node_parser(
                     if #child_ident.name_str() != #kdl_key {
                         continue;
                     }
-                    let child_ctx = ctx.with_child(#child_ident.name_str(), child_index);
+                    let child_ctx = ctx.with_child_at(node, child_index);
                     #inject_prep
                     let v = <#value_ty as ::kdl_config::KdlDecode>::decode(#decode_target, &child_ctx)?;
                     claims.claim_child(child_index);
@@ -1864,8 +1872,7 @@ fn generate_node_parser(
                     )?;
                 }
             }
-        };
-        synthetic_child
+        }
     };
 
     let default_expr = generate_missing_expr(
@@ -1895,7 +1902,7 @@ fn generate_node_parser(
             match field_config.default_placement {
                 ::kdl_config::DefaultPlacement::Exhaustive | ::kdl_config::DefaultPlacement::Child => {
                     for (child_index, #child_ident) in node.iter_children().enumerate() {
-                        let child_ctx = ctx.with_child(#child_ident.name_str(), child_index);
+                        let child_ctx = ctx.with_child_at(node, child_index);
                         let parsed = <#value_ty as ::kdl_config::KdlDecode>::decode(#child_ident, &child_ctx)
                             .map_err(|err| err.with_context(child_ctx.source, child_ctx.path.as_ref(), Some(#child_ident.span().offset())));
                         let v = match parsed {
@@ -2098,7 +2105,7 @@ fn generate_node_vec_parser(
                 ::kdl_config::DefaultPlacement::Exhaustive | ::kdl_config::DefaultPlacement::Child => {
                     let mut #values_ident: Vec<#elem_ty> = Vec::new();
                     for (child_index, #child_ident) in node.iter_children().enumerate() {
-                        let child_ctx = ctx.with_child(#child_ident.name_str(), child_index);
+                        let child_ctx = ctx.with_child_at(node, child_index);
                         #inject_prep
                         let parsed = <#elem_ty as ::kdl_config::KdlDecode>::decode(#decode_target, &child_ctx)
                             .map_err(|err| err.with_context(child_ctx.source, child_ctx.path.as_ref(), Some(#child_ident.span().offset())));
@@ -2133,7 +2140,7 @@ fn generate_node_vec_parser(
                 if !#children_any && #child_ident.name_str() != #kdl_key {
                     continue;
                 }
-                let child_ctx = ctx.with_child(#child_ident.name_str(), child_index);
+                let child_ctx = ctx.with_child_at(node, child_index);
                 #inject_prep
                 let v = <#elem_ty as ::kdl_config::KdlDecode>::decode(#decode_target, &child_ctx)
                     .map_err(|err| err.with_context(child_ctx.source, child_ctx.path.as_ref(), Some(#child_ident.span().offset())))?;
@@ -2177,6 +2184,7 @@ fn selector_func_path(path: &str) -> TokenStream {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn registry_key_extract(
     selector: &SelectorAst,
     struct_name: &str,
@@ -2367,6 +2375,7 @@ fn registry_key_extract(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn children_map_key_extract(
     selector: &SelectorAst,
     struct_name: &str,
@@ -3120,14 +3129,8 @@ fn generate_collection_parser(
                     },
                 )
             };
-            let finalize_vec = if is_registry {
-                quote! {
-                    let #field_ident: #ty = if #field_ident.is_empty() { None } else { Some(#field_ident) };
-                }
-            } else {
-                quote! {
-                    let #field_ident: #ty = if #field_ident.is_empty() { None } else { Some(#field_ident) };
-                }
+            let finalize_vec = quote! {
+                let #field_ident: #ty = if #field_ident.is_empty() { None } else { Some(#field_ident) };
             };
             (field_init, map_insert, finalize_vec)
         }
@@ -3154,7 +3157,7 @@ fn generate_collection_parser(
     let scan_block = quote! {
         for (child_index, #child_ident) in node.iter_children().enumerate() {
             #filter
-            let child_ctx = ctx.with_child(#child_ident.name_str(), child_index);
+            let child_ctx = ctx.with_child_at(node, child_index);
             #key_extract
             #inject_attr
             let #value_ident = <#val_ty as ::kdl_config::KdlDecode>::decode(&#node_copy_ident, &child_ctx)
@@ -3346,6 +3349,55 @@ fn generate_field_validation(
     let field_name = field.ident.to_string();
     let kdl_key = &field.kdl_key;
 
+    let validation_ty = if field.is_optional {
+        field.inner_type().unwrap_or(&field.ty)
+    } else {
+        &field.ty
+    };
+    let has_numeric_rule = scalar_rules.iter().any(|rule| {
+        matches!(
+            rule,
+            ValidationRule::Min(_)
+                | ValidationRule::Max(_)
+                | ValidationRule::Range(_, _)
+                | ValidationRule::MultipleOf(_)
+                | ValidationRule::Positive
+                | ValidationRule::Negative
+                | ValidationRule::NonNegative
+                | ValidationRule::NonPositive
+        )
+    });
+    let has_string_rule = scalar_rules.iter().any(|rule| {
+        matches!(
+            rule,
+            ValidationRule::MinLen(_)
+                | ValidationRule::MaxLen(_)
+                | ValidationRule::Len(_, _)
+                | ValidationRule::MinChars(_)
+                | ValidationRule::MaxChars(_)
+                | ValidationRule::Chars(_, _)
+                | ValidationRule::Pattern(_)
+                | ValidationRule::NonEmpty
+                | ValidationRule::Ascii
+                | ValidationRule::Alphanumeric
+        )
+    });
+    if is_numeric_type(validation_ty) && has_string_rule {
+        return quote! {
+            compile_error!("string validation rules cannot be applied to a numeric field");
+        };
+    }
+    if is_string_type(validation_ty) && has_numeric_rule {
+        return quote! {
+            compile_error!("numeric validation rules cannot be applied to a string field");
+        };
+    }
+    if is_bool_type(validation_ty) && !scalar_rules.is_empty() {
+        return quote! {
+            compile_error!("scalar validation rules cannot be applied to a bool field");
+        };
+    }
+
     let mut blocks = Vec::new();
 
     // Scalar validations (numeric range, string length, etc.)
@@ -3395,16 +3447,31 @@ fn generate_field_validation(
         if let ValidationRule::Func(path_str) = v {
             match syn::parse_str::<syn::Path>(path_str) {
                 Ok(func_path) => {
-                    blocks.push(quote! {
-                        ::kdl_config::run_func_validation(
-                            &#field_ident,
-                            #func_path,
-                            #struct_name,
-                            #field_name,
-                            #kdl_key,
-                            &mut __kdl_validation_errors,
-                        );
-                    });
+                    if field.is_optional {
+                        blocks.push(quote! {
+                            if let Some(__kdl_validation_value) = &#field_ident {
+                                ::kdl_config::run_func_validation(
+                                    __kdl_validation_value,
+                                    #func_path,
+                                    #struct_name,
+                                    #field_name,
+                                    #kdl_key,
+                                    &mut __kdl_validation_errors,
+                                );
+                            }
+                        });
+                    } else {
+                        blocks.push(quote! {
+                            ::kdl_config::run_func_validation(
+                                &#field_ident,
+                                #func_path,
+                                #struct_name,
+                                #field_name,
+                                #kdl_key,
+                                &mut __kdl_validation_errors,
+                            );
+                        });
+                    }
                 }
                 Err(e) => {
                     let msg = format!("invalid function path in validate(func(...)): {e}");
@@ -3515,9 +3582,9 @@ fn generate_cross_field_validations(fields: &[FieldInfo], struct_name: &str) -> 
             };
 
             // Find the other field by matching kdl_key or field ident name
-            let other_ident_field = fields.iter().find(|f| {
-                f.kdl_key == *other_field_name || f.ident.to_string() == *other_field_name
-            });
+            let other_ident_field = fields
+                .iter()
+                .find(|f| f.kdl_key == *other_field_name || f.ident == other_field_name.as_str());
 
             let validation_expr: TokenStream = quote! { #v };
 
@@ -3554,11 +3621,30 @@ fn generate_cross_field_validations(fields: &[FieldInfo], struct_name: &str) -> 
                         }
                     }
                     _ => {
+                        let this_ty = if this_optional {
+                            field.inner_type().unwrap_or(&field.ty)
+                        } else {
+                            &field.ty
+                        };
+                        let other_ty = if other_optional {
+                            other_field.inner_type().unwrap_or(&other_field.ty)
+                        } else {
+                            &other_field.ty
+                        };
+                        if quote! { #this_ty }.to_string() != quote! { #other_ty }.to_string() {
+                            let message = format!(
+                                "cross-field numeric validation requires matching field types; '{}' and '{}' differ",
+                                field_name, other_field_name
+                            );
+                            blocks.push(quote! { compile_error!(#message); });
+                            continue;
+                        }
                         quote! {
-                            ::kdl_config::run_cross_field_validation(
-                                ::kdl_config::AsF64::as_f64(__kdl_cross_this),
-                                ::kdl_config::AsF64::as_f64(__kdl_cross_other),
+                            ::kdl_config::run_typed_cross_field_validation(
+                                __kdl_cross_this,
+                                __kdl_cross_other,
                                 &#validation_expr,
+                                #other_field_name,
                                 #struct_name,
                                 #field_name,
                                 #kdl_key,

@@ -52,3 +52,43 @@ fn array_conversion_accepts_scalar_and_array() {
     .unwrap();
     assert_eq!(scalar, vec![7]);
 }
+
+#[test]
+fn f32_overflow_is_rejected_instead_of_becoming_infinity() {
+    assert!(
+        convert_value_checked::<f32>(
+            &KdlValue::Float(1e300),
+            "Test",
+            "field",
+            "field",
+            Placement::AttrKeyed,
+        )
+        .is_err()
+    );
+}
+
+#[derive(Debug, PartialEq, kdl_config::Kdl)]
+#[kdl(node = "numbers")]
+struct PrimitiveNumbers {
+    #[kdl(attr)]
+    i8_value: i8,
+    #[kdl(attr)]
+    i16_value: i16,
+    #[kdl(attr)]
+    isize_value: isize,
+    #[kdl(attr)]
+    u8_value: u8,
+    #[kdl(attr)]
+    u16_value: u16,
+}
+
+#[test]
+fn all_supported_integer_primitives_derive_and_roundtrip() {
+    let parsed: PrimitiveNumbers = kdl_config::parse_str(
+        "numbers i8_value=-8 i16_value=-16 isize_value=-32 u8_value=8 u16_value=16",
+    )
+    .unwrap();
+    let rendered = kdl_config::to_kdl(&parsed, "numbers");
+    let reparsed: PrimitiveNumbers = kdl_config::parse_str(&rendered).unwrap();
+    assert_eq!(reparsed, parsed);
+}

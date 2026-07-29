@@ -81,6 +81,11 @@ impl<T: KdlValidate> KdlValidate for Option<T> {
 
 pub trait KdlValidateCount {
     fn count(&self) -> usize;
+
+    /// Whether count-based rules should run for this value.
+    fn should_validate_count(&self) -> bool {
+        true
+    }
 }
 
 impl<T> KdlValidateCount for Vec<T> {
@@ -97,6 +102,10 @@ impl<T> KdlValidateCount for Option<Vec<T>> {
             Some(v) => v.len(),
             None => 0,
         }
+    }
+
+    fn should_validate_count(&self) -> bool {
+        self.is_some()
     }
 }
 
@@ -284,6 +293,9 @@ pub fn run_count_validations<T: KdlValidateCount>(
     kdl_key: &str,
     errors: &mut Vec<KdlConfigError>,
 ) {
+    if !value.should_validate_count() {
+        return;
+    }
     let count = value.count();
     for v in validations {
         if let Err(msg) = v.validate_count(count) {
@@ -350,4 +362,77 @@ pub fn run_cross_field_validation(
             msg,
         ));
     }
+}
+
+/// Run an exact, same-type cross-field comparison.
+///
+/// Generated derives use this helper instead of converting integers to
+/// `f64`, which would lose precision above 2^53. Incomparable values such as
+/// NaN are rejected explicitly.
+#[allow(clippy::too_many_arguments)]
+pub fn run_typed_cross_field_validation<T>(
+    value: &T,
+    other_value: &T,
+    validation: &Validation,
+    other_field: &str,
+    struct_name: &str,
+    field_name: &str,
+    kdl_key: &str,
+    errors: &mut Vec<KdlConfigError>,
+) where
+    T: PartialOrd + std::fmt::Display,
+{
+    use std::cmp::Ordering;
+
+    let comparison = value.partial_cmp(other_value);
+    let valid = match (validation, comparison) {
+        (_, None) => false,
+        (Validation::LessThan(_), Some(Ordering::Less)) => true,
+        (Validation::LessThanOrEqual(_), Some(Ordering::Less | Ordering::Equal)) => true,
+        (Validation::GreaterThan(_), Some(Ordering::Greater)) => true,
+        (Validation::GreaterThanOrEqual(_), Some(Ordering::Greater | Ordering::Equal)) => true,
+        (Validation::EqualTo(_), Some(Ordering::Equal)) => true,
+        (Validation::NotEqualTo(_), Some(Ordering::Less | Ordering::Greater)) => true,
+        _ => false,
+    };
+    if valid {
+        return;
+    }
+
+    let message = if comparison.is_none() {
+        format!(
+            "{} cannot be compared with '{}' ({})",
+            value, other_field, other_value
+        )
+    } else {
+        match validation {
+            Validation::LessThan(_) => {
+                format!("{value} must be less than '{other_field}' ({other_value})")
+            }
+            Validation::LessThanOrEqual(_) => {
+                format!("{value} must be less than or equal to '{other_field}' ({other_value})")
+            }
+            Validation::GreaterThan(_) => {
+                format!("{value} must be greater than '{other_field}' ({other_value})")
+            }
+            Validation::GreaterThanOrEqual(_) => {
+                format!("{value} must be greater than or equal to '{other_field}' ({other_value})")
+            }
+            Validation::EqualTo(_) => {
+                format!("{value} must equal '{other_field}' ({other_value})")
+            }
+            Validation::NotEqualTo(_) => {
+                format!("{value} must not equal '{other_field}' ({other_value})")
+            }
+            _ => return,
+        }
+    };
+    errors.push(KdlConfigError::invalid_value(
+        struct_name,
+        field_name,
+        kdl_key,
+        Placement::Unknown,
+        value.to_string(),
+        message,
+    ));
 }

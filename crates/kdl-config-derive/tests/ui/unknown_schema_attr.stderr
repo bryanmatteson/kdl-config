@@ -1,0 +1,5 @@
+error: unknown struct schema attribute: `descriptino`
+ --> tests/ui/unknown_schema_attr.rs:4:31
+  |
+4 | #[kdl(node = "config", schema(descriptino = "typo"))]
+  |                               ^^^^^^^^^^^

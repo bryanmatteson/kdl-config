@@ -1,5 +1,7 @@
 //! KDL formatting helpers for updating top-level blocks.
 
+use crate::{KdlDocument, KdlNodeExt};
+
 /// Formatter utilities for KDL documents.
 pub struct KdlFormatter;
 
@@ -39,7 +41,8 @@ impl KdlFormatter {
     /// Format a block with the provided body, indenting lines by four spaces.
     pub fn format_block(block_name: &str, body: &str) -> String {
         let mut lines = Vec::new();
-        lines.push(format!("{block_name} {{"));
+        let rendered_name = crate::new_kdl_node(block_name).name().to_string();
+        lines.push(format!("{rendered_name} {{"));
 
         for line in body.lines() {
             if line.trim().is_empty() {
@@ -57,148 +60,27 @@ impl KdlFormatter {
     ///
     /// Returns (start, end) byte offsets of the entire block including the node name.
     pub fn find_block(content: &str, block_name: &str) -> Option<(usize, usize)> {
-        let pattern = format!("{block_name} {{");
-        let mut search_start = 0;
-
-        while let Some(rel_pos) = content[search_start..].find(&pattern) {
-            let pos = search_start + rel_pos;
-            let at_line_start = pos == 0 || content[..pos].ends_with('\n');
-            let trimmed_start = content[..pos].rfind('\n').map(|n| n + 1).unwrap_or(0);
-            let prefix = &content[trimmed_start..pos];
-            let only_whitespace = prefix.chars().all(|c| c.is_whitespace());
-
-            if at_line_start || only_whitespace {
-                let block_start = trimmed_start;
-                if let Some(end) = Self::find_matching_brace(content, pos + pattern.len() - 1) {
-                    let mut block_end = end + 1;
-                    if content[block_end..].starts_with('\n') {
-                        block_end += 1;
-                    }
-                    return Some((block_start, block_end));
-                }
-            }
-
-            search_start = pos + 1;
+        let document = content.parse::<KdlDocument>().ok()?;
+        let node = document
+            .nodes()
+            .iter()
+            .find(|node| node.base_name() == block_name && node.children().is_some())?;
+        let span = node.span();
+        let node_start = span.offset();
+        let mut block_start = content[..node_start]
+            .rfind('\n')
+            .map_or(0, |newline| newline + 1);
+        if !content[block_start..node_start]
+            .chars()
+            .all(char::is_whitespace)
+        {
+            block_start = node_start;
         }
-
-        None
-    }
-
-    /// Find the matching closing brace for an opening brace.
-    fn find_matching_brace(content: &str, open_pos: usize) -> Option<usize> {
-        let bytes = content.as_bytes();
-        if bytes.get(open_pos) != Some(&b'{') {
-            return None;
+        let mut block_end = node_start + span.len();
+        if content[block_end..].starts_with('\n') {
+            block_end += 1;
         }
-
-        let mut depth = 1;
-        let mut pos = open_pos + 1;
-        let mut in_string = false;
-        let mut raw_hashes: Option<usize> = None;
-        let mut in_line_comment = false;
-        let mut in_block_comment = false;
-
-        while pos < bytes.len() && depth > 0 {
-            if in_line_comment {
-                if bytes[pos] == b'\n' {
-                    in_line_comment = false;
-                }
-                pos += 1;
-                continue;
-            }
-
-            if in_block_comment {
-                if bytes[pos] == b'*' && bytes.get(pos + 1) == Some(&b'/') {
-                    in_block_comment = false;
-                    pos += 2;
-                    continue;
-                }
-                pos += 1;
-                continue;
-            }
-
-            if let Some(hashes) = raw_hashes {
-                if bytes[pos] == b'"' {
-                    let mut matched = true;
-                    for offset in 0..hashes {
-                        if bytes.get(pos + 1 + offset) != Some(&b'#') {
-                            matched = false;
-                            break;
-                        }
-                    }
-                    if matched {
-                        raw_hashes = None;
-                        pos += 1 + hashes;
-                        continue;
-                    }
-                }
-                pos += 1;
-                continue;
-            }
-
-            if in_string {
-                if bytes[pos] == b'\\' {
-                    pos += 2;
-                    continue;
-                }
-                if bytes[pos] == b'"' {
-                    in_string = false;
-                    pos += 1;
-                    continue;
-                }
-                pos += 1;
-                continue;
-            }
-
-            if bytes[pos] == b'/' && bytes.get(pos + 1) == Some(&b'/') {
-                in_line_comment = true;
-                pos += 2;
-                continue;
-            }
-            if bytes[pos] == b'/' && bytes.get(pos + 1) == Some(&b'*') {
-                in_block_comment = true;
-                pos += 2;
-                continue;
-            }
-
-            if bytes[pos] == b'r' {
-                let mut idx = pos + 1;
-                let mut hashes = 0usize;
-                while bytes.get(idx) == Some(&b'#') {
-                    hashes += 1;
-                    idx += 1;
-                }
-                if bytes.get(idx) == Some(&b'"') {
-                    raw_hashes = Some(hashes);
-                    pos = idx + 1;
-                    continue;
-                }
-            }
-
-            if bytes[pos] == b'"' {
-                in_string = true;
-                pos += 1;
-                continue;
-            }
-
-            if bytes[pos] == b'{' {
-                depth += 1;
-                pos += 1;
-                continue;
-            }
-            if bytes[pos] == b'}' {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(pos);
-                }
-                pos += 1;
-                continue;
-            }
-
-            pos += 1;
-        }
-
-        if depth == 0 { Some(pos) } else { None }
+        Some((block_start, block_end))
     }
 }
 
@@ -248,5 +130,14 @@ mod tests {
         let output = KdlFormatter::replace_block(input, "config", None);
         assert!(!output.contains("config {"));
         assert!(output.contains("other {}"));
+    }
+
+    #[test]
+    fn nested_blocks_are_not_treated_as_top_level() {
+        let input = "root {\n    config {\n        name \"nested\"\n    }\n}\n";
+        assert_eq!(KdlFormatter::find_block(input, "config"), None);
+        let output = KdlFormatter::replace_block(input, "config", Some("name \"top-level\""));
+        assert!(output.contains("name \"nested\""));
+        assert!(output.ends_with("config {\n    name \"top-level\"\n}"));
     }
 }

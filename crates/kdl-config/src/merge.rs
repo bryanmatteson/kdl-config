@@ -33,6 +33,21 @@ impl DeepMerge for bool {
     }
 }
 
+macro_rules! impl_deep_merge_replace {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl DeepMerge for $ty {
+                #[inline]
+                fn deep_merge(self, other: Self) -> Self {
+                    other
+                }
+            }
+        )+
+    };
+}
+
+impl_deep_merge_replace!(i8, i16, i128, isize, u8, u16);
+
 impl DeepMerge for u32 {
     #[inline]
     fn deep_merge(self, other: Self) -> Self {

@@ -108,6 +108,49 @@ impl FromKdlValue for bool {
     }
 }
 
+macro_rules! impl_from_kdl_signed {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl FromKdlValue for $ty {
+                const TYPE_NAME: &'static str = stringify!($ty);
+
+                fn from_value(value: &KdlValue) -> Option<Self> {
+                    match value {
+                        KdlValue::Integer(n)
+                            if *n >= <$ty>::MIN as i128 && *n <= <$ty>::MAX as i128 =>
+                        {
+                            Some(*n as $ty)
+                        }
+                        _ => None,
+                    }
+                }
+            }
+        )+
+    };
+}
+
+macro_rules! impl_from_kdl_unsigned {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl FromKdlValue for $ty {
+                const TYPE_NAME: &'static str = stringify!($ty);
+
+                fn from_value(value: &KdlValue) -> Option<Self> {
+                    match value {
+                        KdlValue::Integer(n) if *n >= 0 && *n <= <$ty>::MAX as i128 => {
+                            Some(*n as $ty)
+                        }
+                        _ => None,
+                    }
+                }
+            }
+        )+
+    };
+}
+
+impl_from_kdl_signed!(i8, i16, isize);
+impl_from_kdl_unsigned!(u8, u16);
+
 impl FromKdlValue for i64 {
     const TYPE_NAME: &'static str = "i64";
 
@@ -201,8 +244,14 @@ impl FromKdlValue for f32 {
 
     fn from_value(value: &KdlValue) -> Option<Self> {
         match value {
-            KdlValue::Float(f) => Some(*f as f32),
-            KdlValue::Integer(n) => Some(*n as f32),
+            KdlValue::Float(f) => {
+                let narrowed = *f as f32;
+                (!f.is_finite() || narrowed.is_finite()).then_some(narrowed)
+            }
+            KdlValue::Integer(n) => {
+                let narrowed = *n as f32;
+                narrowed.is_finite().then_some(narrowed)
+            }
             _ => None,
         }
     }
@@ -253,17 +302,17 @@ pub fn convert_value_checked<T: FromKdlValue>(
     kdl_key: &str,
     placement: Placement,
 ) -> Result<T, KdlConfigError> {
-    if let KdlValue::Integer(n) = value {
-        if T::from_value(value).is_none() {
-            return Err(KdlConfigError::out_of_range(
-                struct_name,
-                field_name,
-                kdl_key,
-                placement,
-                n.to_string(),
-                T::TYPE_NAME,
-            ));
-        }
+    if let KdlValue::Integer(n) = value
+        && T::from_value(value).is_none()
+    {
+        return Err(KdlConfigError::out_of_range(
+            struct_name,
+            field_name,
+            kdl_key,
+            placement,
+            n.to_string(),
+            T::TYPE_NAME,
+        ));
     }
 
     convert_value(value, struct_name, field_name, kdl_key, placement)

@@ -33,9 +33,14 @@ macro_rules! impl_kdl_decode_value {
 impl_kdl_decode_value!(String);
 impl_kdl_decode_value!(PathBuf);
 impl_kdl_decode_value!(bool);
+impl_kdl_decode_value!(i8);
+impl_kdl_decode_value!(i16);
 impl_kdl_decode_value!(i64);
 impl_kdl_decode_value!(i128);
 impl_kdl_decode_value!(i32);
+impl_kdl_decode_value!(isize);
+impl_kdl_decode_value!(u8);
+impl_kdl_decode_value!(u16);
 impl_kdl_decode_value!(u64);
 impl_kdl_decode_value!(u32);
 impl_kdl_decode_value!(usize);

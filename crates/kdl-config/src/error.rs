@@ -7,7 +7,7 @@ use kdl::KdlError;
 
 /// Find the closest match from `candidates` using Levenshtein distance.
 /// Returns `None` if no candidate is close enough (max distance 2, and
-/// distance must be strictly less than `input.len()` to avoid nonsense
+/// distance must be strictly less than `input.len()` to avoid irrelevant
 /// suggestions for very short inputs).
 pub fn suggest_similar<'a>(input: &str, candidates: &[&'a str]) -> Option<&'a str> {
     let mut best: Option<(&str, usize)> = None;
@@ -227,18 +227,28 @@ impl fmt::Display for KdlConfigError {
             write!(f, " field '{field}'")?;
         }
 
-        if let Some(location) = self.location {
-            write!(f, " at line {}, column {}", location.line, location.column)?;
+        if let Some(location) = &self.location {
+            if let Some(source) = &location.source {
+                write!(
+                    f,
+                    " at {}:{}:{}",
+                    source.display(),
+                    location.line,
+                    location.column
+                )?;
+            } else {
+                write!(f, " at line {}, column {}", location.line, location.column)?;
+            }
         }
 
         if let Some(ref path) = self.node_path {
             write!(f, " (path: {path})")?;
         }
 
-        if let Some(ref key) = self.kdl_key {
-            if self.field_name.as_deref() != Some(key.as_str()) {
-                write!(f, " (kdl key: '{key}')")?;
-            }
+        if let Some(ref key) = self.kdl_key
+            && self.field_name.as_deref() != Some(key.as_str())
+        {
+            write!(f, " (kdl key: '{key}')")?;
         }
 
         if self.placement != Placement::Unknown {
@@ -260,7 +270,7 @@ impl std::error::Error for KdlConfigError {}
 impl KdlConfigError {
     pub fn from_kdl_parse_error(struct_name: impl Into<String>, error: KdlError) -> Self {
         let location = primary_kdl_error_location(&error);
-        let message = primary_kdl_error_message(&error, location);
+        let message = primary_kdl_error_message(&error, location.as_ref());
         Self {
             struct_name: struct_name.into(),
             field_name: None,
@@ -282,10 +292,10 @@ impl KdlConfigError {
         if self.node_path.is_none() {
             self.node_path = path.cloned();
         }
-        if self.location.is_none() {
-            if let (Some(source), Some(offset)) = (source, offset) {
-                self.location = Some(source.location(offset));
-            }
+        if self.location.is_none()
+            && let (Some(source), Some(offset)) = (source, offset)
+        {
+            self.location = Some(source.location(offset));
         }
         // Propagate context into Multiple inner errors so each sub-error
         // carries its own location and path annotations.
@@ -294,10 +304,67 @@ impl KdlConfigError {
                 if inner.node_path.is_none() {
                     inner.node_path = path.cloned();
                 }
-                if inner.location.is_none() {
-                    if let (Some(source), Some(offset)) = (source, offset) {
-                        inner.location = Some(source.location(offset));
-                    }
+                if inner.location.is_none()
+                    && let (Some(source), Some(offset)) = (source, offset)
+                {
+                    inner.location = Some(source.location(offset));
+                }
+            }
+        }
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_node_context(
+        mut self,
+        source: Option<&Source>,
+        path: Option<&NodePath>,
+        node: &crate::KdlNode,
+    ) -> Self {
+        if self.node_path.is_none() {
+            self.node_path = path.cloned();
+        }
+
+        if let ErrorKind::Multiple(inner_errors) = &mut self.kind {
+            for error in inner_errors {
+                *error = error.clone().with_node_context(source, path, node);
+            }
+            return self;
+        }
+
+        if self.location.is_none() {
+            let offset = match self.placement {
+                Placement::AttrKeyed => self.kdl_key.as_deref().and_then(|key| {
+                    node.entries()
+                        .iter()
+                        .find(|entry| entry.name().is_some_and(|name| name.value() == key))
+                        .map(|entry| entry.span().offset())
+                }),
+                Placement::Value | Placement::Child => self.kdl_key.as_deref().and_then(|key| {
+                    node.iter_children()
+                        .find(|child| child.name().value() == key)
+                        .map(|child| child.span().offset())
+                }),
+                _ => None,
+            }
+            .unwrap_or_else(|| node.span().offset());
+            if let Some(source) = source {
+                self.location = Some(source.location(offset));
+            }
+        }
+
+        self
+    }
+
+    pub fn with_source_path(mut self, path: impl AsRef<std::path::Path>) -> Self {
+        let path = path.as_ref().to_path_buf();
+        if let Some(location) = &mut self.location {
+            location.source = Some(path.clone());
+        }
+        if let ErrorKind::Multiple(inner_errors) = &mut self.kind {
+            for error in inner_errors {
+                if let Some(location) = &mut error.location {
+                    location.source = Some(path.clone());
                 }
             }
         }
@@ -647,11 +714,11 @@ impl KdlConfigError {
 
 fn primary_kdl_error_location(error: &KdlError) -> Option<NodeLocation> {
     let diagnostic = error.diagnostics.first()?;
-    let offset: usize = diagnostic.span.offset().into();
+    let offset: usize = diagnostic.span.offset();
     Some(Source::new(error.input.as_ref().clone()).location(offset))
 }
 
-fn primary_kdl_error_message(error: &KdlError, location: Option<NodeLocation>) -> String {
+fn primary_kdl_error_message(error: &KdlError, location: Option<&NodeLocation>) -> String {
     let Some(diagnostic) = error.diagnostics.first() else {
         return error.to_string();
     };
@@ -676,10 +743,10 @@ fn primary_kdl_error_message(error: &KdlError, location: Option<NodeLocation>) -
         }
     }
 
-    if let Some(location) = location {
-        if let Some(snippet) = line_snippet_at(&error.input, location.line, location.column) {
-            details.push(format!("near: `{snippet}`"));
-        }
+    if let Some(location) = location
+        && let Some(snippet) = line_snippet_at(&error.input, location.line, location.column)
+    {
+        details.push(format!("near: `{snippet}`"));
     }
 
     if details.is_empty() {

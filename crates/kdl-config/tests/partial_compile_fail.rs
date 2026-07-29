@@ -1,5 +1,5 @@
 //! Invalid-case fixtures for the auto-`KdlPartial` generator: each proves the
-//! generator yields a *descriptive compile error* rather than silently wrong
+//! generator reports a descriptive compile error instead of applying incorrect
 //! merge semantics (kdl-config plan, Change 3 negative stopping criterion).
 //!
 //! Covered here (stable `syn::Error` diagnostics): registry-as-`Vec`, `modifier`.

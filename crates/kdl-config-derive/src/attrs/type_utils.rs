@@ -93,7 +93,6 @@ pub fn is_numeric_type(ty: &Type) -> bool {
                         | "u16"
                         | "u32"
                         | "u64"
-                        | "u128"
                         | "isize"
                         | "usize"
                         | "f32"
@@ -101,6 +100,28 @@ pub fn is_numeric_type(ty: &Type) -> bool {
                 )
             })
             .unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// KDL integers are signed 128-bit values, so `u128` cannot be rendered
+/// losslessly across its full domain.
+pub fn contains_unsupported_numeric_type(ty: &Type) -> bool {
+    match ty {
+        Type::Path(TypePath { path, .. }) => {
+            let Some(segment) = path.segments.last() else {
+                return false;
+            };
+            if segment.ident == "u128" {
+                return true;
+            }
+            if let syn::PathArguments::AngleBracketed(args) = &segment.arguments {
+                return args.args.iter().any(|arg| {
+                    matches!(arg, syn::GenericArgument::Type(inner) if contains_unsupported_numeric_type(inner))
+                });
+            }
+            false
+        }
         _ => false,
     }
 }
@@ -123,10 +144,10 @@ pub fn is_value_type(ty: &Type) -> bool {
         return true;
     }
 
-    if is_option_type(ty) {
-        if let Some(inner) = extract_inner_type(ty) {
-            return is_value_type(inner);
-        }
+    if is_option_type(ty)
+        && let Some(inner) = extract_inner_type(ty)
+    {
+        return is_value_type(inner);
     }
 
     false
@@ -134,34 +155,30 @@ pub fn is_value_type(ty: &Type) -> bool {
 
 /// Extract the inner type from `Option<T>` or `Vec<T>`.
 pub fn extract_inner_type(ty: &Type) -> Option<&Type> {
-    if let Type::Path(TypePath { path, .. }) = ty {
-        if let Some(segment) = path.segments.last() {
-            if let syn::PathArguments::AngleBracketed(args) = &segment.arguments {
-                if let Some(syn::GenericArgument::Type(inner)) = args.args.first() {
-                    return Some(inner);
-                }
-            }
-        }
+    if let Type::Path(TypePath { path, .. }) = ty
+        && let Some(segment) = path.segments.last()
+        && let syn::PathArguments::AngleBracketed(args) = &segment.arguments
+        && let Some(syn::GenericArgument::Type(inner)) = args.args.first()
+    {
+        return Some(inner);
     }
     None
 }
 
 /// Extract key and value types from `HashMap<K, V>`.
 pub fn extract_hashmap_types(ty: &Type) -> Option<(&Type, &Type)> {
-    if let Type::Path(TypePath { path, .. }) = ty {
-        if let Some(segment) = path.segments.last() {
-            if segment.ident == "HashMap" {
-                if let syn::PathArguments::AngleBracketed(args) = &segment.arguments {
-                    let mut iter = args.args.iter();
-                    if let (
-                        Some(syn::GenericArgument::Type(key_ty)),
-                        Some(syn::GenericArgument::Type(val_ty)),
-                    ) = (iter.next(), iter.next())
-                    {
-                        return Some((key_ty, val_ty));
-                    }
-                }
-            }
+    if let Type::Path(TypePath { path, .. }) = ty
+        && let Some(segment) = path.segments.last()
+        && segment.ident == "HashMap"
+        && let syn::PathArguments::AngleBracketed(args) = &segment.arguments
+    {
+        let mut iter = args.args.iter();
+        if let (
+            Some(syn::GenericArgument::Type(key_ty)),
+            Some(syn::GenericArgument::Type(val_ty)),
+        ) = (iter.next(), iter.next())
+        {
+            return Some((key_ty, val_ty));
         }
     }
     None
@@ -169,20 +186,18 @@ pub fn extract_hashmap_types(ty: &Type) -> Option<(&Type, &Type)> {
 
 /// Extract key and value types from `BTreeMap<K, V>`.
 pub fn extract_btreemap_types(ty: &Type) -> Option<(&Type, &Type)> {
-    if let Type::Path(TypePath { path, .. }) = ty {
-        if let Some(segment) = path.segments.last() {
-            if segment.ident == "BTreeMap" {
-                if let syn::PathArguments::AngleBracketed(args) = &segment.arguments {
-                    let mut iter = args.args.iter();
-                    if let (
-                        Some(syn::GenericArgument::Type(key_ty)),
-                        Some(syn::GenericArgument::Type(val_ty)),
-                    ) = (iter.next(), iter.next())
-                    {
-                        return Some((key_ty, val_ty));
-                    }
-                }
-            }
+    if let Type::Path(TypePath { path, .. }) = ty
+        && let Some(segment) = path.segments.last()
+        && segment.ident == "BTreeMap"
+        && let syn::PathArguments::AngleBracketed(args) = &segment.arguments
+    {
+        let mut iter = args.args.iter();
+        if let (
+            Some(syn::GenericArgument::Type(key_ty)),
+            Some(syn::GenericArgument::Type(val_ty)),
+        ) = (iter.next(), iter.next())
+        {
+            return Some((key_ty, val_ty));
         }
     }
     None
@@ -190,12 +205,12 @@ pub fn extract_btreemap_types(ty: &Type) -> Option<(&Type, &Type)> {
 
 /// Extract types from a 2-tuple `(A, B)`.
 pub fn extract_tuple_types(ty: &Type) -> Option<(&Type, &Type)> {
-    if let Type::Tuple(tuple) = ty {
-        if tuple.elems.len() == 2 {
-            let mut iter = tuple.elems.iter();
-            if let (Some(first), Some(second)) = (iter.next(), iter.next()) {
-                return Some((first, second));
-            }
+    if let Type::Tuple(tuple) = ty
+        && tuple.elems.len() == 2
+    {
+        let mut iter = tuple.elems.iter();
+        if let (Some(first), Some(second)) = (iter.next(), iter.next()) {
+            return Some((first, second));
         }
     }
     None
@@ -203,16 +218,13 @@ pub fn extract_tuple_types(ty: &Type) -> Option<(&Type, &Type)> {
 
 /// Extract types from `Vec<(A, B)>`.
 pub fn extract_vec_tuple_types(ty: &Type) -> Option<(&Type, &Type)> {
-    if let Type::Path(TypePath { path, .. }) = ty {
-        if let Some(segment) = path.segments.last() {
-            if segment.ident == "Vec" {
-                if let syn::PathArguments::AngleBracketed(args) = &segment.arguments {
-                    if let Some(syn::GenericArgument::Type(inner)) = args.args.first() {
-                        return extract_tuple_types(inner);
-                    }
-                }
-            }
-        }
+    if let Type::Path(TypePath { path, .. }) = ty
+        && let Some(segment) = path.segments.last()
+        && segment.ident == "Vec"
+        && let syn::PathArguments::AngleBracketed(args) = &segment.arguments
+        && let Some(syn::GenericArgument::Type(inner)) = args.args.first()
+    {
+        return extract_tuple_types(inner);
     }
     None
 }
@@ -237,12 +249,11 @@ pub fn extract_children_map_types(ty: &Type) -> Option<(ChildrenMapKind, &Type, 
         return Some((ChildrenMapKind::Vec, key_ty, val_ty));
     }
 
-    if is_option_type(ty) {
-        if let Some(inner) = extract_inner_type(ty) {
-            if let Some((key_ty, val_ty)) = extract_vec_tuple_types(inner) {
-                return Some((ChildrenMapKind::OptionVec, key_ty, val_ty));
-            }
-        }
+    if is_option_type(ty)
+        && let Some(inner) = extract_inner_type(ty)
+        && let Some((key_ty, val_ty)) = extract_vec_tuple_types(inner)
+    {
+        return Some((ChildrenMapKind::OptionVec, key_ty, val_ty));
     }
 
     None
@@ -254,20 +265,18 @@ pub fn extract_children_map_types(ty: &Type) -> Option<(ChildrenMapKind, &Type, 
 /// - `Vec<(String, V)>` -> `(V, false)`
 /// - `Option<Vec<(String, V)>>` -> `(V, true)`
 pub fn extract_registry_vec_value(ty: &Type) -> Option<(&Type, bool)> {
-    if let Some((key_ty, val_ty)) = extract_vec_tuple_types(ty) {
-        if is_string_type(key_ty) {
-            return Some((val_ty, false));
-        }
+    if let Some((key_ty, val_ty)) = extract_vec_tuple_types(ty)
+        && is_string_type(key_ty)
+    {
+        return Some((val_ty, false));
     }
 
-    if is_option_type(ty) {
-        if let Some(inner) = extract_inner_type(ty) {
-            if let Some((key_ty, val_ty)) = extract_vec_tuple_types(inner) {
-                if is_string_type(key_ty) {
-                    return Some((val_ty, true));
-                }
-            }
-        }
+    if is_option_type(ty)
+        && let Some(inner) = extract_inner_type(ty)
+        && let Some((key_ty, val_ty)) = extract_vec_tuple_types(inner)
+        && is_string_type(key_ty)
+    {
+        return Some((val_ty, true));
     }
 
     None

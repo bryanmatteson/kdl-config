@@ -1,0 +1,5 @@
+error: unknown kdl attribute: `deny_unkown`
+ --> tests/ui/unknown_struct_attr.rs:4:24
+  |
+4 | #[kdl(node = "config", deny_unkown)]
+  |                        ^^^^^^^^^^^

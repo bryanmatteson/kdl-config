@@ -175,11 +175,11 @@ impl UsedKeys {
                 }
             } else {
                 if !self.args.contains(&arg_index) {
-                    if let KdlValue::String(token) = entry.value() {
-                        if self.flags.contains(token) {
-                            arg_index += 1;
-                            continue;
-                        }
+                    if let KdlValue::String(token) = entry.value()
+                        && self.flags.contains(token)
+                    {
+                        arg_index += 1;
+                        continue;
                     }
                     return Err(KdlConfigError::unknown_argument(struct_name, arg_index));
                 }
@@ -355,14 +355,14 @@ fn scan_flag_tokens(
         }
         let value = entry.value();
         if let KdlValue::String(s) = value {
-            if let Some((other_pos, other_neg)) = other_style {
-                if s == other_pos || s == other_neg {
-                    return Err(KdlConfigError::incompatible_placement(
-                        struct_name,
-                        field_name,
-                        "flag token is not valid for the configured flag style",
-                    ));
-                }
+            if let Some((other_pos, other_neg)) = other_style
+                && (s == other_pos || s == other_neg)
+            {
+                return Err(KdlConfigError::incompatible_placement(
+                    struct_name,
+                    field_name,
+                    "flag token is not valid for the configured flag style",
+                ));
             }
 
             if s == pos1 {
@@ -393,6 +393,7 @@ fn scan_flag_tokens(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn find_flag_with_style_marked(
     node: &KdlNode,
     key: &str,
@@ -426,14 +427,14 @@ pub fn find_flag_with_style_marked(
         };
 
         for arg in node.args() {
-            if let KdlValue::String(s) = arg {
-                if s == &other_pos || s == &other_neg {
-                    return Err(KdlConfigError::incompatible_placement(
-                        struct_name,
-                        field_name,
-                        "flag token is not valid for the configured flag style",
-                    ));
-                }
+            if let KdlValue::String(s) = arg
+                && (s == &other_pos || s == &other_neg)
+            {
+                return Err(KdlConfigError::incompatible_placement(
+                    struct_name,
+                    field_name,
+                    "flag token is not valid for the configured flag style",
+                ));
             }
         }
 
@@ -549,10 +550,10 @@ pub fn canonicalize_node_aliases(node: &KdlNode, aliases: &[(&str, &str)]) -> Kd
     let mut clone = node.clone();
 
     for entry in clone.entries_mut() {
-        if let Some(name) = entry.name() {
-            if let Some(canonical) = alias_map.get(name.value()) {
-                entry.set_name(Some((*canonical).to_string()));
-            }
+        if let Some(name) = entry.name()
+            && let Some(canonical) = alias_map.get(name.value())
+        {
+            entry.set_name(Some((*canonical).to_string()));
         }
     }
 

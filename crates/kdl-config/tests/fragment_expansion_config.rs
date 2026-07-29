@@ -116,7 +116,7 @@ fn disabling_fragments_works_with_document_root_mode() {
 
 #[test]
 fn derive_attribute_disables_fragments_for_typed_entry_points() {
-    assert!(!FragmentFreeMachinaDocument::EXPAND_FRAGMENTS);
+    const { assert!(!FragmentFreeMachinaDocument::EXPAND_FRAGMENTS) };
     let input = format!("machina {{\n{ARTIFACT}}}\n");
 
     let parsed: FragmentFreeMachinaDocument = parse_str(&input).unwrap();

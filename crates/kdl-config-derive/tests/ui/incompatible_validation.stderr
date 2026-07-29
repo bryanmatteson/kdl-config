@@ -1,0 +1,7 @@
+error: numeric validation rules cannot be applied to a string field
+ --> tests/ui/incompatible_validation.rs:3:10
+  |
+3 | #[derive(KdlNode)]
+  |          ^^^^^^^
+  |
+  = note: this error originates in the derive macro `KdlNode` (in Nightly builds, run with -Z macro-backtrace for more info)

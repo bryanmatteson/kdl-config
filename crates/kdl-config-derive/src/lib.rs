@@ -1,3 +1,8 @@
+//! Derive macros for `kdl-config`.
+//!
+//! Applications should normally depend on `kdl-config`, which re-exports
+//! these macros alongside the runtime traits they implement.
+
 mod attrs;
 mod choice_gen;
 mod enum_gen;
@@ -49,16 +54,13 @@ fn derive_kdl_node_impl(input: &DeriveInput) -> syn::Result<proc_macro2::TokenSt
                     let mut skipped_fields: Vec<syn::Ident> = Vec::new();
 
                     for field in fields {
-                        match FieldInfo::from_field(field, struct_attrs.rename_all)? {
-                            Some(info) => {
-                                if info.is_skipped {
-                                    skipped_fields.push(info.ident.clone());
-                                    skipped_infos.push(info);
-                                } else {
-                                    field_infos.push(info);
-                                }
+                        if let Some(info) = FieldInfo::from_field(field, struct_attrs.rename_all)? {
+                            if info.is_skipped {
+                                skipped_fields.push(info.ident.clone());
+                                skipped_infos.push(info);
+                            } else {
+                                field_infos.push(info);
                             }
-                            None => {}
                         }
                     }
 
@@ -102,19 +104,16 @@ fn derive_kdl_node_impl(input: &DeriveInput) -> syn::Result<proc_macro2::TokenSt
                     let mut tuple_values: Vec<proc_macro2::TokenStream> = Vec::new();
 
                     for (index, field) in unnamed.unnamed.iter().enumerate() {
-                        match FieldInfo::from_tuple_field(field, index)? {
-                            Some(info) => {
-                                if info.is_skipped {
-                                    skipped_infos.push(info.clone());
-                                    tuple_values
-                                        .push(quote::quote! { ::std::default::Default::default() });
-                                } else {
-                                    let ident = &info.ident;
-                                    tuple_values.push(quote::quote! { #ident });
-                                    field_infos.push(info);
-                                }
+                        if let Some(info) = FieldInfo::from_tuple_field(field, index)? {
+                            if info.is_skipped {
+                                skipped_infos.push(info.clone());
+                                tuple_values
+                                    .push(quote::quote! { ::std::default::Default::default() });
+                            } else {
+                                let ident = &info.ident;
+                                tuple_values.push(quote::quote! { #ident });
+                                field_infos.push(info);
                             }
-                            None => {}
                         }
                     }
 
@@ -345,7 +344,7 @@ fn derive_kdl_node_impl(input: &DeriveInput) -> syn::Result<proc_macro2::TokenSt
                 }
             }
         }
-        Data::Enum(data) => enum_gen::generate_enum_impl(&input, data),
+        Data::Enum(data) => enum_gen::generate_enum_impl(input, data),
         Data::Union(_) => Err(syn::Error::new_spanned(
             struct_name,
             "KdlNode can only be derived for structs or enums, not unions",

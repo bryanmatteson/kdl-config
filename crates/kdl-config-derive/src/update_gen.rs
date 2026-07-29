@@ -96,60 +96,125 @@ pub(crate) fn generate_field_update(
     let cond = render_condition(field, &access);
     let kind = field_kind(field);
     let render_placement = render_placement_for(struct_attrs, field, kind);
+    let has_explicit_placement = field.placement.attr
+        || field.placement.keyed
+        || field.placement.positional.is_some()
+        || field.placement.positional_list
+        || field.placement.flag.is_some()
+        || field.placement.value
+        || field.placement.child
+        || field.placement.children
+        || field.placement.children_any
+        || field.placement.registry;
 
-    let update_body = match render_placement {
-        RenderPlacement::Attr => generate_update_attr(field, &access),
-        RenderPlacement::Value => generate_update_value(field, &access),
-        RenderPlacement::Child => generate_update_child(field, &access, &struct_name_str),
-        RenderPlacement::Children => generate_update_children(field, &access, &struct_name_str),
-        RenderPlacement::Registry => generate_update_collection(field, &access, &struct_name_str),
+    let update_body = if !has_explicit_placement
+        && matches!(kind, FieldKind::ValueScalar | FieldKind::ValueVec)
+    {
+        let attr_update = generate_update_attr(field, &access);
+        let value_update = generate_update_value(field, &access);
+        let exhaustive_update = if matches!(kind, FieldKind::ValueVec) {
+            &value_update
+        } else {
+            &attr_update
+        };
+        quote! {
+            let __kdl_has_attr = node.attr_values(#kdl_key).is_some();
+            let __kdl_has_child = node
+                .children()
+                .is_some_and(|children| children.nodes().iter().any(
+                    |child| child.base_name() == #kdl_key
+                ));
+            if __kdl_has_attr {
+                #attr_update
+            } else if __kdl_has_child {
+                #value_update
+            } else {
+                match struct_config.default_placement {
+                    ::kdl_config::DefaultPlacement::Attr => {
+                        #attr_update
+                    }
+                    ::kdl_config::DefaultPlacement::Exhaustive => {
+                        #exhaustive_update
+                    }
+                    ::kdl_config::DefaultPlacement::Value
+                    | ::kdl_config::DefaultPlacement::Child => {
+                        #value_update
+                    }
+                }
+            }
+        }
+    } else {
+        match render_placement {
+            RenderPlacement::Attr => generate_update_attr(field, &access),
+            RenderPlacement::Value => generate_update_value(field, &access),
+            RenderPlacement::Child => generate_update_child(field, &access, &struct_name_str),
+            RenderPlacement::Children => generate_update_children(field, &access, &struct_name_str),
+            RenderPlacement::Registry => {
+                generate_update_collection(field, &access, &struct_name_str)
+            }
+        }
     };
 
-    let remove_body = match render_placement {
-        RenderPlacement::Attr => {
-            quote! {
-                ::kdl_config::remove_attr_entries(node, #kdl_key);
+    let remove_body = if !has_explicit_placement
+        && matches!(kind, FieldKind::ValueScalar | FieldKind::ValueVec)
+    {
+        quote! {
+            ::kdl_config::remove_attr_entries(node, #kdl_key);
+            if let Some(children) = node.children_mut() {
+                children.nodes_mut().retain(|child| child.base_name() != #kdl_key);
             }
         }
-        RenderPlacement::Value | RenderPlacement::Child | RenderPlacement::Children => {
-            let extra_attr_removals = if matches!(render_placement, RenderPlacement::Child)
-                && (field.tag_attr.is_some() || !field.hoist_attrs.is_empty())
-            {
-                let tag_attr = field.tag_attr.as_ref().map(|value| quote! {
-                    ::kdl_config::remove_attr_entries(node, #value);
-                });
-                let hoist_removals = field.hoist_attrs.iter().map(|value| quote! {
-                    ::kdl_config::remove_attr_entries(node, #value);
-                });
+    } else {
+        match render_placement {
+            RenderPlacement::Attr => {
                 quote! {
-                    #tag_attr
-                    #(#hoist_removals)*
-                }
-            } else {
-                quote! {}
-            };
-            quote! {
-                #extra_attr_removals
-                if let Some(children) = node.children_mut() {
-                    children.nodes_mut().retain(|child| child.base_name() != #kdl_key);
+                    ::kdl_config::remove_attr_entries(node, #kdl_key);
                 }
             }
-        }
-        RenderPlacement::Registry => {
-            let filter = match field.collection.as_ref().map(|spec| &spec.mode) {
-                Some(CollectionMode::Registry { container }) => {
-                    quote! { child.base_name() != #container }
+            RenderPlacement::Value | RenderPlacement::Child | RenderPlacement::Children => {
+                let extra_attr_removals = if matches!(render_placement, RenderPlacement::Child)
+                    && (field.tag_attr.is_some() || !field.hoist_attrs.is_empty())
+                {
+                    let tag_attr = field.tag_attr.as_ref().map(|value| {
+                        quote! {
+                            ::kdl_config::remove_attr_entries(node, #value);
+                        }
+                    });
+                    let hoist_removals = field.hoist_attrs.iter().map(|value| {
+                        quote! {
+                            ::kdl_config::remove_attr_entries(node, #value);
+                        }
+                    });
+                    quote! {
+                        #tag_attr
+                        #(#hoist_removals)*
+                    }
+                } else {
+                    quote! {}
+                };
+                quote! {
+                    #extra_attr_removals
+                    if let Some(children) = node.children_mut() {
+                        children.nodes_mut().retain(|child| child.base_name() != #kdl_key);
+                    }
                 }
-                Some(CollectionMode::ChildrenMapNode { node }) => {
-                    quote! { child.base_name() != #node }
-                }
-                Some(CollectionMode::ChildrenMapAll) | None => {
-                    quote! { false }
-                }
-            };
-            quote! {
-                if let Some(children) = node.children_mut() {
-                    children.nodes_mut().retain(|child| { #filter });
+            }
+            RenderPlacement::Registry => {
+                let filter = match field.collection.as_ref().map(|spec| &spec.mode) {
+                    Some(CollectionMode::Registry { container }) => {
+                        quote! { child.base_name() != #container }
+                    }
+                    Some(CollectionMode::ChildrenMapNode { node }) => {
+                        quote! { child.base_name() != #node }
+                    }
+                    Some(CollectionMode::ChildrenMapAll) | None => {
+                        quote! { false }
+                    }
+                };
+                quote! {
+                    if let Some(children) = node.children_mut() {
+                        children.nodes_mut().retain(|child| { #filter });
+                    }
                 }
             }
         }
@@ -199,10 +264,9 @@ fn render_condition(field: &FieldInfo, accessor: &FieldAccessor) -> TokenStream 
 
 /// Determine the render placement for a field during update codegen.
 ///
-/// NOTE: This intentionally differs from `render_gen::render_placement_for` in
-/// collection handling. Update always returns `Registry` for collections because
-/// it patches via registry semantics regardless of the underlying mode, while
-/// render dispatches on `CollectionMode` to produce the correct output shape.
+/// This intentionally differs from `render_gen::render_placement_for` for
+/// collections. Updates use registry semantics to patch every collection mode,
+/// while rendering dispatches on `CollectionMode` to produce its output shape.
 fn render_placement_for(
     struct_attrs: &StructAttrs,
     field: &FieldInfo,
@@ -247,7 +311,6 @@ fn render_placement_for(
 
     let default_placement = struct_attrs
         .default_placement
-        .clone()
         .unwrap_or(DefaultPlacement::Exhaustive);
     match kind {
         FieldKind::ValueScalar => RenderPlacement::Attr,
@@ -269,8 +332,8 @@ fn generate_update_attr(field: &FieldInfo, access: &FieldAccessor) -> TokenStrea
     let kdl_key = &field.kdl_key;
 
     let is_bool = field.is_bool;
-    let bool_mode = field.bool_mode.clone();
-    let flag_style = field.flag_style.clone();
+    let bool_mode = field.bool_mode;
+    let flag_style = field.flag_style;
 
     if !is_bool {
         if field.placement.positional_list {
@@ -281,8 +344,8 @@ fn generate_update_attr(field: &FieldInfo, access: &FieldAccessor) -> TokenStrea
                     if let Some(values) = #reference {
                         node.entries_mut().retain(|entry| entry.name().is_some());
                         for (idx, value) in values.iter().enumerate() {
-                            let v = ::kdl_config::value_to_kdl(&#val_expr);
-                            ::kdl_config::update_or_insert_positional(node, idx, v);
+                            let __kdl_value = #val_expr;
+                            ::kdl_config::update_or_insert_positional_value(node, idx, &__kdl_value);
                         }
                     } else {
                         node.entries_mut().retain(|entry| entry.name().is_some());
@@ -292,8 +355,8 @@ fn generate_update_attr(field: &FieldInfo, access: &FieldAccessor) -> TokenStrea
             return quote! {
                 node.entries_mut().retain(|entry| entry.name().is_some());
                 for (idx, value) in (#reference).iter().enumerate() {
-                    let v = ::kdl_config::value_to_kdl(&#val_expr);
-                    ::kdl_config::update_or_insert_positional(node, idx, v);
+                    let __kdl_value = #val_expr;
+                    ::kdl_config::update_or_insert_positional_value(node, idx, &__kdl_value);
                 }
             };
         }
@@ -304,16 +367,16 @@ fn generate_update_attr(field: &FieldInfo, access: &FieldAccessor) -> TokenStrea
                 let val_expr = value_from_expr(field, quote! { value.clone() });
                 return quote! {
                     if let Some(value) = #reference {
-                        let v = ::kdl_config::value_to_kdl(&#val_expr);
-                        ::kdl_config::update_or_insert_positional(node, #positional, v);
+                        let __kdl_value = #val_expr;
+                        ::kdl_config::update_or_insert_positional_value(node, #positional, &__kdl_value);
                     }
                 };
             }
             let value = &access.value;
             let val_expr = value_from_expr(field, quote! { #value.clone() });
             return quote! {
-                let v = ::kdl_config::value_to_kdl(&#val_expr);
-                ::kdl_config::update_or_insert_positional(node, #positional, v);
+                let __kdl_value = #val_expr;
+                ::kdl_config::update_or_insert_positional_value(node, #positional, &__kdl_value);
             };
         }
     }
@@ -326,8 +389,8 @@ fn generate_update_attr(field: &FieldInfo, access: &FieldAccessor) -> TokenStrea
                 if let Some(values) = #reference {
                     ::kdl_config::remove_attr_entries(node, #kdl_key);
                     for value in values {
-                        let v = ::kdl_config::value_to_kdl(&#val_expr);
-                        let mut entry = ::kdl_config::KdlEntry::new(v);
+                        let __kdl_value = #val_expr;
+                        let mut entry = ::kdl_config::value_to_kdl_entry(&__kdl_value);
                         entry.set_name(Some(#kdl_key.to_string()));
                         node.entries_mut().push(entry);
                     }
@@ -339,8 +402,8 @@ fn generate_update_attr(field: &FieldInfo, access: &FieldAccessor) -> TokenStrea
             quote! {
                 ::kdl_config::remove_attr_entries(node, #kdl_key);
                 for value in #reference {
-                    let v = ::kdl_config::value_to_kdl(&#val_expr);
-                    let mut entry = ::kdl_config::KdlEntry::new(v);
+                    let __kdl_value = #val_expr;
+                    let mut entry = ::kdl_config::value_to_kdl_entry(&__kdl_value);
                     entry.set_name(Some(#kdl_key.to_string()));
                     node.entries_mut().push(entry);
                 }
@@ -351,8 +414,8 @@ fn generate_update_attr(field: &FieldInfo, access: &FieldAccessor) -> TokenStrea
         let val_expr = value_from_expr(field, quote! { value.clone() });
         quote! {
             if let Some(value) = #reference {
-                let v = ::kdl_config::value_to_kdl(&#val_expr);
-                ::kdl_config::update_or_insert_attr(node, #kdl_key, v);
+                let __kdl_value = #val_expr;
+                ::kdl_config::update_or_insert_attr_value(node, #kdl_key, &__kdl_value);
             } else {
                 ::kdl_config::remove_attr_entries(node, #kdl_key);
             }
@@ -361,8 +424,8 @@ fn generate_update_attr(field: &FieldInfo, access: &FieldAccessor) -> TokenStrea
         let value = &access.value;
         let val_expr = value_from_expr(field, quote! { #value.clone() });
         quote! {
-            let v = ::kdl_config::value_to_kdl(&#val_expr);
-            ::kdl_config::update_or_insert_attr(node, #kdl_key, v);
+            let __kdl_value = #val_expr;
+            ::kdl_config::update_or_insert_attr_value(node, #kdl_key, &__kdl_value);
         }
     };
 
@@ -487,8 +550,8 @@ fn generate_update_value(field: &FieldInfo, access: &FieldAccessor) -> TokenStre
                         child.entries_mut().retain(|entry| entry.name().is_none());
                         child.entries_mut().clear();
                         for value in values {
-                            let v = ::kdl_config::value_to_kdl(&#val_expr_elem);
-                            child.entries_mut().push(::kdl_config::KdlEntry::new(v));
+                            let __kdl_value = #val_expr_elem;
+                            child.entries_mut().push(::kdl_config::value_to_kdl_entry(&__kdl_value));
                         }
                     }
                 } else {
@@ -519,8 +582,8 @@ fn generate_update_value(field: &FieldInfo, access: &FieldAccessor) -> TokenStre
                     child.entries_mut().retain(|entry| entry.name().is_none());
                     child.entries_mut().clear();
                     for value in #reference {
-                        let v = ::kdl_config::value_to_kdl(&#val_expr_elem);
-                        child.entries_mut().push(::kdl_config::KdlEntry::new(v));
+                        let __kdl_value = #val_expr_elem;
+                        child.entries_mut().push(::kdl_config::value_to_kdl_entry(&__kdl_value));
                     }
                 }
             }
@@ -548,8 +611,8 @@ fn generate_update_value(field: &FieldInfo, access: &FieldAccessor) -> TokenStre
                 if let Some(child) = target_child {
                     child.entries_mut().retain(|entry| entry.name().is_none());
                     child.entries_mut().clear();
-                    let v = ::kdl_config::value_to_kdl(&#val_expr_elem);
-                    child.entries_mut().push(::kdl_config::KdlEntry::new(v));
+                    let __kdl_value = #val_expr_elem;
+                    child.entries_mut().push(::kdl_config::value_to_kdl_entry(&__kdl_value));
                 }
             } else {
                 if let Some(children) = node.children_mut() {
@@ -580,8 +643,8 @@ fn generate_update_value(field: &FieldInfo, access: &FieldAccessor) -> TokenStre
             if let Some(child) = target_child {
                 child.entries_mut().retain(|entry| entry.name().is_none());
                 child.entries_mut().clear();
-                let v = ::kdl_config::value_to_kdl(&#val_expr_owned);
-                child.entries_mut().push(::kdl_config::KdlEntry::new(v));
+                let __kdl_value = #val_expr_owned;
+                child.entries_mut().push(::kdl_config::value_to_kdl_entry(&__kdl_value));
             }
         }
     }
@@ -626,16 +689,18 @@ fn generate_update_child(
 
     if tagged_child {
         let tag_attr = field.tag_attr.as_ref().map(|value| quote! { #value });
-        let hoist_attrs: Vec<TokenStream> =
-            field.hoist_attrs.iter().map(|value| quote! { #value }).collect();
+        let hoist_attrs: Vec<TokenStream> = field
+            .hoist_attrs
+            .iter()
+            .map(|value| quote! { #value })
+            .collect();
         let canonicalize_child = {
             let hoist_parent = hoist_attrs.iter().map(|attr| {
                 quote! {
                     ::kdl_config::remove_attr_entries(node, #attr);
                     if let Some(values) = rendered_child.attr_values(#attr).map(|values| values.to_vec()) {
                         for value in values {
-                            let v = ::kdl_config::value_to_kdl(&value);
-                            ::kdl_config::update_or_insert_attr(node, #attr, v);
+                            ::kdl_config::update_or_insert_attr_value(node, #attr, &value);
                         }
                         rendered_child = rendered_child.without_attr(#attr);
                     }
@@ -646,8 +711,7 @@ fn generate_update_child(
                     ::kdl_config::remove_attr_entries(node, #tag_attr);
                     if let Some(values) = rendered_child.attr_values(#tag_attr).map(|values| values.to_vec()) {
                         for value in values {
-                            let v = ::kdl_config::value_to_kdl(&value);
-                            ::kdl_config::update_or_insert_attr(node, #tag_attr, v);
+                            ::kdl_config::update_or_insert_attr_value(node, #tag_attr, &value);
                         }
                         rendered_child = rendered_child.without_attr(#tag_attr);
                     }
@@ -1177,14 +1241,14 @@ fn generate_collection_key_set(selector: &SelectorAst, target: TokenStream) -> T
         SelectorAst::Arg(index) => {
             let idx = *index as usize;
             quote! {
-                let v = ::kdl_config::value_to_kdl(&::kdl_config::Value::from(key.clone()));
-                ::kdl_config::update_or_insert_positional(#target, #idx, v);
+                let __kdl_value = ::kdl_config::Value::from(key.clone());
+                ::kdl_config::update_or_insert_positional_value(#target, #idx, &__kdl_value);
             }
         }
         SelectorAst::Attr(name) => {
             quote! {
-                let v = ::kdl_config::value_to_kdl(&::kdl_config::Value::from(key.clone()));
-                ::kdl_config::update_or_insert_attr(#target, #name, v);
+                let __kdl_value = ::kdl_config::Value::from(key.clone());
+                ::kdl_config::update_or_insert_attr_value(#target, #name, &__kdl_value);
             }
         }
         SelectorAst::Name => {

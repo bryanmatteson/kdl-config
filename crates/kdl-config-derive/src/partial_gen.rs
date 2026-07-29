@@ -2,7 +2,9 @@ use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use syn::{Data, DeriveInput, Fields, LitStr, Type};
 
-use crate::attrs::{FieldInfo, RenameStrategy, StructAttrs, extract_inner_type, parse_struct_attrs};
+use crate::attrs::{
+    FieldInfo, FieldOrder, RenameStrategy, StructAttrs, extract_inner_type, parse_struct_attrs,
+};
 
 pub fn generate_kdl_partial_impl(input: &DeriveInput) -> syn::Result<TokenStream> {
     // Two forms:
@@ -49,7 +51,6 @@ fn generate_explicit_impl(input: &DeriveInput, partial_for: &str) -> syn::Result
                         fn apply_to(self, base: #partial_for) -> #partial_for {
                             #partial_for {
                                 #(#merged_fields,)*
-                                ..base
                             }
                         }
                     }
@@ -135,10 +136,13 @@ fn generate_auto_partial(input: &DeriveInput) -> syn::Result<TokenStream> {
 
     let partial_ident = format_ident!("{}Partial", base_ident);
     let rename_attr = rename_all_attr(&struct_attrs);
+    let field_order_attr = field_order_attr(&struct_attrs);
+    let base_update = (apply_exprs.len() < named.named.len()).then(|| quote! { ..base });
 
     Ok(quote! {
         #[derive(::core::clone::Clone, ::core::fmt::Debug, ::core::default::Default, ::kdl_config::Kdl)]
         #rename_attr
+        #field_order_attr
         #vis struct #partial_ident {
             #(#partial_fields,)*
         }
@@ -147,7 +151,7 @@ fn generate_auto_partial(input: &DeriveInput) -> syn::Result<TokenStream> {
             fn apply_to(self, base: #base_ident) -> #base_ident {
                 #base_ident {
                     #(#apply_exprs,)*
-                    ..base
+                    #base_update
                 }
             }
         }
@@ -160,11 +164,12 @@ fn generate_auto_partial(input: &DeriveInput) -> syn::Result<TokenStream> {
 ///   predicates type against the base field type, not `Option<T>`, breaking the
 ///   mirror's render codegen (always stripped; the mirror is never rendered);
 /// - `merge` / `partial` — base-only policies (already consumed via `FieldInfo`);
-/// - `default` / `default_fn` — stripped ONLY when the mirror field is
+/// - `default` / `default_fn` — stripped when the mirror field is
 ///   `Option`-typed (then absent decodes to `None`, not `Some(<default>)`, which
 ///   would clobber lower layers). On a non-`Option` mirror field (Vec / map /
 ///   non-optional flatten) the default is what relieves required-ness, so it is
-///   KEPT — stripping it would make the field a required node in every layer.
+///   retained because stripping it would make the field a required node in
+///   every layer.
 fn partial_field_attrs(field: &syn::Field, strip_default: bool) -> Vec<TokenStream> {
     const ALWAYS_STRIP: &[&str] = &[
         "skip_serializing_if",
@@ -209,14 +214,14 @@ struct FieldMapping {
     apply: TokenStream,
 }
 
-// Each `FieldInfo` shape is handled explicitly below; shapes where a leaf
-// override would be silently *wrong* (modifier, registry-as-Vec, malformed
-// `children`) yield a descriptive compile error rather than a fallthrough.
+// Each `FieldInfo` shape is handled explicitly below. Shapes that cannot
+// preserve leaf-override semantics (modifier, registry-as-Vec, malformed
+// `children`) produce a descriptive compile error.
 fn map_field(info: &FieldInfo, ty: &Type) -> syn::Result<FieldMapping> {
     let ident = &info.ident;
 
     // `#[kdl(partial = "whole")]` forces a leaf override regardless of
-    // placement — the escape hatch for child-placed enums / foreign types.
+    // placement. This supports child-placed enums and foreign types.
     if info.partial.as_deref() == Some("whole") {
         return Ok(leaf_mapping(info, ty));
     }
@@ -386,6 +391,18 @@ fn rename_all_attr(struct_attrs: &StructAttrs) -> TokenStream {
         RenameStrategy::Uppercase => "UPPERCASE",
     };
     quote! { #[kdl(rename_all = #s)] }
+}
+
+fn field_order_attr(struct_attrs: &StructAttrs) -> TokenStream {
+    if !struct_attrs.field_order_explicit {
+        return quote! {};
+    }
+    let value = match struct_attrs.field_order {
+        FieldOrder::Canonical => "canonical",
+        FieldOrder::Declaration => "declaration",
+        FieldOrder::Lexicographical => "lexicographical",
+    };
+    quote! { #[kdl(sort = #value)] }
 }
 
 // ---------------------------------------------------------------------------

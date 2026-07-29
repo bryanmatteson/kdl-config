@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
-use kdl_config::{parse_str, parse_str_roundtrip};
+use kdl_config::{
+    ParseConfig, RootMode, parse_str, parse_str_roundtrip, parse_str_roundtrip_with_config,
+};
 use kdl_config_derive::{Kdl, KdlNode};
 
 #[derive(Debug, PartialEq, KdlNode)]
@@ -28,6 +30,44 @@ fn roundtrip_rerenders_when_dirty() {
     let rendered = parsed.to_kdl().unwrap();
     assert!(rendered.contains("changed"));
     assert_ne!(rendered.trim(), src);
+}
+
+#[derive(Debug, PartialEq, KdlNode)]
+#[kdl(node = "config")]
+struct ExhaustiveRoundTrip {
+    name: String,
+}
+
+#[test]
+fn roundtrip_preserves_implicit_child_placement() {
+    let src = "config {\n    name \"old\"\n}\n";
+    let mut parsed = parse_str_roundtrip::<ExhaustiveRoundTrip>(src).unwrap();
+    parsed.value_mut().name = "new".to_string();
+
+    let rendered = parsed.to_kdl().unwrap();
+    assert!(rendered.contains("name new"));
+    assert!(!rendered.contains("name=\"new\""));
+    let reparsed = parse_str::<ExhaustiveRoundTrip>(&rendered).unwrap();
+    assert_eq!(reparsed.name, "new");
+}
+
+#[test]
+fn document_roundtrip_keeps_implicit_scalar_mutations() {
+    let config = ParseConfig {
+        root_mode: RootMode::Document {
+            name: "config".to_string(),
+        },
+        ..ParseConfig::default()
+    };
+    let mut parsed =
+        parse_str_roundtrip_with_config::<ExhaustiveRoundTrip>("name \"old\"\n", &config).unwrap();
+    parsed.value_mut().name = "new".to_string();
+
+    let rendered = parsed.to_kdl().unwrap();
+    assert_eq!(rendered.trim(), "name new");
+    let reparsed =
+        kdl_config::parse_str_with_config::<ExhaustiveRoundTrip>(&rendered, &config).unwrap();
+    assert_eq!(reparsed.name, "new");
 }
 
 #[derive(Debug, PartialEq, Kdl)]

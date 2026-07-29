@@ -1,5 +1,5 @@
 [tools]
-    rust          = "latest"
-    rust-analyzer = "latest"
+    rust          = "stable"
+    rust-analyzer = "stable"
 
 [tasks]

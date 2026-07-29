@@ -35,8 +35,12 @@ pub(crate) fn parse_config_with_config_and_origin(
 
     crate::preprocess_document(&mut document, config, Some(&index), origin)?;
 
-    for (idx, node) in document.nodes().iter().enumerate() {
-        let child = parse_kdl_node(node, &index, None, idx)?;
+    let mut sibling_counts = std::collections::HashMap::<String, usize>::new();
+    for node in document.nodes() {
+        let name = node.base_name().to_string();
+        let same_name_index = sibling_counts.entry(name).or_default();
+        let child = parse_kdl_node(node, &index, None, *same_name_index)?;
+        *same_name_index += 1;
         root.add_child(child);
     }
 
@@ -94,19 +98,19 @@ pub(crate) fn parse_kdl_node(
         .with_modifier(modifier)
         .with_location(index.location(location))
         .with_path(path);
-    if let Some(repr) = repr {
-        if repr.starts_with('"') || repr.starts_with('#') || repr.starts_with('r') {
-            result = result.with_name_repr(repr.to_string());
-        }
+    if let Some(repr) = repr
+        && (repr.starts_with('"') || repr.starts_with('#') || repr.starts_with('r'))
+    {
+        result = result.with_name_repr(repr.to_string());
     }
 
     for entry in node.entries() {
         if let Some(name) = entry.name() {
             let key = name.value().to_string();
-            if let Some(repr) = name.repr() {
-                if repr.starts_with('"') || repr.starts_with('#') || repr.starts_with('r') {
-                    result.set_attr_repr(key.clone(), repr.to_string());
-                }
+            if let Some(repr) = name.repr()
+                && (repr.starts_with('"') || repr.starts_with('#') || repr.starts_with('r'))
+            {
+                result.set_attr_repr(key.clone(), repr.to_string());
             }
             let value = kdl_value_to_value(entry.value())?;
             result.set_attr(key, value);
@@ -121,8 +125,12 @@ pub(crate) fn parse_kdl_node(
     }
 
     if let Some(children) = node.children() {
-        for (idx, child) in children.nodes().iter().enumerate() {
-            let child_node = parse_kdl_node(child, index, result.path(), idx)?;
+        let mut sibling_counts = std::collections::HashMap::<String, usize>::new();
+        for child in children.nodes() {
+            let child_name = child.base_name().to_string();
+            let same_name_index = sibling_counts.entry(child_name).or_default();
+            let child_node = parse_kdl_node(child, index, result.path(), *same_name_index)?;
+            *same_name_index += 1;
             result.add_child(child_node);
         }
     }

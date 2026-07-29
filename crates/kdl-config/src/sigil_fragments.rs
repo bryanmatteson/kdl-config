@@ -34,6 +34,7 @@ struct SigilFragmentDef {
     children: Vec<KdlNode>,
     source: Option<PathBuf>,
     location: Option<crate::NodeLocation>,
+    origins: HashMap<usize, crate::NodeLocation>,
     local: bool,
 }
 
@@ -159,7 +160,8 @@ fn load_sigil_library(
         ))
     })?;
     let mut doc: KdlDocument = contents.parse().map_err(|err: kdl::KdlError| {
-        let mut error = KdlConfigError::from_kdl_parse_error("KDL fragment library", err);
+        let mut error = KdlConfigError::from_kdl_parse_error("KDL fragment library", err)
+            .with_source_path(path);
         error.struct_name = format!("fragment library {}", path.display());
         error
     })?;
@@ -176,7 +178,7 @@ fn load_sigil_library(
 
     stack.push(path.to_path_buf());
     collect_imports(&mut doc, Some(path), registry, loaded, stack)?;
-    let source = crate::Source::new(contents);
+    let source = crate::Source::with_path(contents, path);
     let mut had_fragments = false;
     collect_definitions(
         &mut doc,
@@ -285,7 +287,7 @@ fn collect_definitions(
                     },
                     |path| path.display().to_string(),
                 );
-                if let Some(location) = existing.location {
+                if let Some(location) = existing.location.as_ref() {
                     first.push_str(&format!(
                         " at line {}, column {}",
                         location.line, location.column
@@ -350,14 +352,59 @@ fn parse_definition(
         .map(|children| children.nodes().to_vec())
         .unwrap_or_default();
     validate_definition_children(&children)?;
+    let origins = collect_origin_locations(&entries, &children, location);
     Ok(SigilFragmentDef {
         key: FragmentKey::new(target, name),
         entries,
         children,
         source: source.map(Path::to_path_buf),
         location: location.map(|provider| provider.location(node.span().offset())),
+        origins,
         local,
     })
+}
+
+fn collect_origin_locations(
+    entries: &[KdlEntry],
+    children: &[KdlNode],
+    location: Option<&dyn LocationProvider>,
+) -> HashMap<usize, crate::NodeLocation> {
+    fn collect_node(
+        node: &KdlNode,
+        location: &dyn LocationProvider,
+        origins: &mut HashMap<usize, crate::NodeLocation>,
+    ) {
+        origins.insert(
+            node.span().offset(),
+            location.location(node.span().offset()),
+        );
+        for entry in node.entries() {
+            origins.insert(
+                entry.span().offset(),
+                location.location(entry.span().offset()),
+            );
+        }
+        if let Some(children) = node.children() {
+            for child in children.nodes() {
+                collect_node(child, location, origins);
+            }
+        }
+    }
+
+    let Some(location) = location else {
+        return HashMap::new();
+    };
+    let mut origins = HashMap::new();
+    for entry in entries {
+        origins.insert(
+            entry.span().offset(),
+            location.location(entry.span().offset()),
+        );
+    }
+    for child in children {
+        collect_node(child, location, &mut origins);
+    }
+    origins
 }
 
 fn validate_definition_children(children: &[KdlNode]) -> Result<(), KdlConfigError> {
@@ -568,6 +615,14 @@ fn resolve_fragment(
         children.nodes_mut().extend(definition.children.clone());
         materialized.set_children(children);
     }
+    if !definition.local {
+        if let (Some(definition_location), Some(location)) = (definition.location.clone(), location)
+            && let Some(offset) = location.register_location(definition_location)
+        {
+            materialized.set_span((offset, materialized.span().len()));
+        }
+        remap_materialized_origins(&mut materialized, &definition.origins, location);
+    }
     let result = expand_node(&mut materialized, registry, location, expansion, stack);
     stack.pop();
     result?;
@@ -578,6 +633,43 @@ fn resolve_fragment(
         .unwrap_or_default();
     let _ = use_node;
     Ok(ResolvedFragment { entries, children })
+}
+
+fn remap_materialized_origins(
+    node: &mut KdlNode,
+    origins: &HashMap<usize, crate::NodeLocation>,
+    location: Option<&dyn LocationProvider>,
+) {
+    fn remap_span(
+        offset: usize,
+        len: usize,
+        origins: &HashMap<usize, crate::NodeLocation>,
+        location: &dyn LocationProvider,
+    ) -> Option<(usize, usize)> {
+        let origin = origins.get(&offset)?.clone();
+        let virtual_offset = location.register_location(origin)?;
+        Some((virtual_offset, len))
+    }
+
+    let Some(location) = location else {
+        return;
+    };
+    for entry in node.entries_mut() {
+        if let Some(span) = remap_span(entry.span().offset(), entry.span().len(), origins, location)
+        {
+            entry.set_span(span);
+        }
+    }
+    if let Some(children) = node.children_mut() {
+        for child in children.nodes_mut() {
+            if let Some(span) =
+                remap_span(child.span().offset(), child.span().len(), origins, location)
+            {
+                child.set_span(span);
+            }
+            remap_materialized_origins(child, origins, Some(location));
+        }
+    }
 }
 
 fn insert_fragment_entries(entries: &mut Vec<(KdlEntry, EntryOrigin)>, incoming: Vec<KdlEntry>) {

@@ -28,6 +28,15 @@ impl RenameStrategy {
     }
 }
 
+/// Ordering strategy for derived KDL rendering.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FieldOrder {
+    #[default]
+    Canonical,
+    Declaration,
+    Lexicographical,
+}
+
 /// Default placement strategy for fields without explicit placement.
 #[derive(Debug, Clone, Copy)]
 pub enum DefaultPlacement {

@@ -153,10 +153,17 @@ fn parse_roundtrip_with_config_and_origin<T: KdlDecode + KdlUpdate>(
     let mut effective_config = config.clone();
     effective_config.expand_fragments &= T::EXPAND_FRAGMENTS;
     let config = &effective_config;
-    let raw_doc: KdlDocument = contents
-        .parse()
-        .map_err(|e: kdl::KdlError| KdlConfigError::from_kdl_parse_error("KDL Document", e))?;
-    let source = Source::new(contents.to_string());
+    let raw_doc: KdlDocument = contents.parse().map_err(|e: kdl::KdlError| {
+        let error = KdlConfigError::from_kdl_parse_error("KDL Document", e);
+        match origin {
+            Some(path) => error.with_source_path(path),
+            None => error,
+        }
+    })?;
+    let source = origin.map_or_else(
+        || Source::new(contents.to_string()),
+        |path| Source::with_path(contents.to_string(), path),
+    );
     let mut expanded = raw_doc.clone();
     let mut sigil_snapshot = None;
     if config.expand_fragments {

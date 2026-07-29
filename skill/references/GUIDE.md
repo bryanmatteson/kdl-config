@@ -1,4 +1,4 @@
-# kdl-config — Authoritative Agent Skill Reference
+# kdl-config Reference Guide
 
 ## What This Crate Does
 
@@ -14,7 +14,8 @@
 - **Fragments** — reusable KDL template blocks expanded before typed parsing
 - **Layered loading** — stack multiple config files with merge modifiers (`+`, `-`, `!`, `~`)
 
-The crate solves the problem of turning human-authored KDL into strongly typed Rust configuration, and back, without losing author intent.
+The crate maps human-authored KDL to strongly typed Rust configuration and
+renders those values without discarding author intent.
 
 Consumers normally depend only on `kdl-config` itself. The derive macros generate code against `::kdl_config::*`, so downstream crates typically do not need to depend on `kdl` directly.
 
@@ -32,11 +33,12 @@ Use this guide when you need to:
 - author layered config with merge modifiers,
 - or review a KDL surface for correctness and readability.
 
-Treat this as a **field manual for agents**. The goal is not just to list attributes, but to explain:
+This guide explains:
+
 - what each attribute does,
 - what KDL it produces,
 - when to use it,
-- and what tradeoffs it implies.
+- what tradeoffs it implies.
 
 ---
 
@@ -99,10 +101,10 @@ The decode pipeline is best understood as:
 
 1. **Parse** raw values from KDL by placement
 2. **Convert** using `From`, `TryFrom`, or scalar conversion helpers
-3. **Validate** field-level rules
-4. **Validate** cross-field and struct-level rules
+3. **Validate** field-level and cross-field rules
+4. **Construct** the Rust value
 5. **Post-process** with `post_decode` if present
-6. **Construct / finalize** the Rust value
+6. **Validate** struct-level rules and finalize
 
 That separation matters. A field may successfully parse from KDL but still fail conversion or validation.
 
@@ -112,7 +114,7 @@ That separation matters. A field may successfully parse from KDL but still fail 
 
 ### `#[derive(Kdl)]` — Unified Derive
 
-This is usually the best default. It inspects the container and selected attributes and generates the appropriate behavior.
+This is usually the best default. Structs and enums use node mode unless an explicit mode attribute selects another behavior.
 
 High-level modes:
 
@@ -121,9 +123,9 @@ High-level modes:
 | plain struct or `#[kdl(node = "...")]` | **Node** | KDL node mapping |
 | `#[kdl(choice)]` on enum | **Choice** | dispatch by child node name |
 | `#[kdl(value)]` on enum/newtype | **Value** | scalar KDL value |
-| `#[kdl(schema)]` | **Schema** | schema-only metadata |
+| `#[kdl(schema)]` on a union | **Schema** | schema-only metadata |
 
-Use `Kdl` when you want one derive that follows the type shape naturally.
+Use `Kdl` when you want one derive with explicit opt-ins for scalar-value or node-name-choice enums. A bare `#[kdl(node)]` selects node mode without constraining the external node name; use `node = "name"` to validate the name.
 
 ### `#[derive(KdlNode)]`
 
@@ -143,7 +145,7 @@ Use for scalar-like types:
 - **unit enums** that map to string values,
 - **newtype structs** that map to a single scalar value.
 
-This is ideal when the type is semantically richer than a primitive but should still behave like a scalar in KDL.
+Use this when a type has domain meaning but should behave like a scalar in KDL.
 
 ### `#[derive(KdlChoice)]`
 
@@ -268,6 +270,18 @@ Use this to keep rendered KDL clean.
 ### `skip_serialize_empty_collections`
 
 Omit empty `Vec`, `HashMap`, and similar collection fields when rendering.
+
+### `sort = "..."` — Canonical Field Ordering
+
+| Value | Behavior |
+|---|---|
+| `"canonical"` | Compatibility default: sorted attrs, then sorted scalar-value and structured-child groups |
+| `"declaration"` | Rust field declaration order within each KDL structural level |
+| `"lexicographical"` | All named fields sorted by rendered KDL name |
+
+Positional indexes and collection element ordering remain authoritative.
+Round-trip updates preserve authored source order; this option controls
+canonical serialization.
 
 Use this to avoid noisy serializer-looking output.
 
@@ -551,7 +565,8 @@ config {
 }
 ```
 
-Use `children_map` when the key source is part of the design, not just a registry convention.
+Use `children_map` when the key source is part of the language design rather
+than an internal registry convention.
 
 ### `modifier` — Merge Modifier Capture
 
@@ -712,7 +727,7 @@ Use this when the field has intentionally different accumulation or override sem
 
 Forces canonical render placement even if decoding accepts multiple shapes.
 
-This is extremely useful when you want to accept compatibility inputs but always render one canonical form.
+Use this to accept compatibility inputs while rendering one canonical form.
 
 ---
 
@@ -762,7 +777,8 @@ struct Config {
 config provider="openai"
 ```
 
-This is ideal for **newtypes** where the domain should not use raw primitives everywhere, but the config format should remain straightforward.
+Use this for newtypes that keep raw primitives out of the domain model while
+leaving the config format straightforward.
 
 Common uses:
 - `UserId(String)`
@@ -814,10 +830,11 @@ struct ServerConfig {
 server port=8080
 ```
 
-This is ideal for validated domain types such as:
+Use this for validated domain types such as:
 - `Port(u16)`
 - `Percent(f64)`
 - `Weight(f64)`
+- `Identifier(String)`
 - `Slug(String)`
 - bounded integer newtypes
 - URL-like wrappers with validation
@@ -919,7 +936,7 @@ Use this when config is loaded from multiple layers such as:
 
 Use for sparse patch-like overlays.
 
-This is ideal for:
+Use this for:
 - developer override files,
 - admin patches,
 - UI-generated partial edits,
@@ -934,7 +951,8 @@ When layered loading is active, node prefixes carry meaning:
 - `!node` — replace
 - `~node` — flatten/merge into target
 
-Only use or teach these when the config system actually supports merge-aware layering. They are powerful, but they should not appear in a simple single-file config unless layering is part of the design.
+Use these only when the config system supports merge-aware layering. Keep them
+out of single-file examples unless layering is part of the design.
 
 ---
 
@@ -1008,7 +1026,8 @@ Use these rules when designing or reviewing a KDL surface:
 ## Red Flags
 
 - Relying on exhaustive placement for a public config language without documenting a canonical form
-- Using positional args for operational settings just because it is shorter
+- Using positional arguments for operational settings without natural
+  positional meaning
 - Flattening concepts that deserve a child namespace
 - Using `append` on non-vector fields
 - Treating aliases as peer style choices instead of compatibility bridges
@@ -1026,7 +1045,7 @@ When answering with this skill:
 - explain the type shape before showing final KDL,
 - show the canonical authored form first,
 - mention alternate accepted forms only when debugging or compatibility requires it,
-- explain why a placement was chosen, not just what it is called,
+- explain both the placement and the reason for choosing it,
 - and when `from` / `try_from` is involved, explain the domain boundary clearly.
 
-A good answer should tell the user not just **what** the derive does, but **why** they would choose it.
+Explain what the derive does and why it fits the type being discussed.

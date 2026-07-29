@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use kdl::{KdlEntry, KdlNode, KdlValue};
 
-use crate::types::Modifier;
+use crate::types::{Modifier, Value};
 
 pub trait KdlNodeExt {
     fn name_str(&self) -> &str;
@@ -108,10 +108,10 @@ impl KdlNodeExt for KdlNode {
     fn attr_values(&self, key: &str) -> Option<Vec<&KdlValue>> {
         let mut values = Vec::new();
         for entry in self.entries() {
-            if let Some(name) = entry.name() {
-                if name.value() == key {
-                    values.push(entry.value());
-                }
+            if let Some(name) = entry.name()
+                && name.value() == key
+            {
+                values.push(entry.value());
             }
         }
         if values.is_empty() {
@@ -123,10 +123,10 @@ impl KdlNodeExt for KdlNode {
 
     fn attr(&self, key: &str) -> Option<&KdlValue> {
         for entry in self.entries() {
-            if let Some(name) = entry.name() {
-                if name.value() == key {
-                    return Some(entry.value());
-                }
+            if let Some(name) = entry.name()
+                && name.value() == key
+            {
+                return Some(entry.value());
             }
         }
         None
@@ -185,10 +185,10 @@ pub fn arg_entry_index(node: &KdlNode, index: usize) -> Option<usize> {
 pub fn attr_entry_indices(node: &KdlNode, key: &str) -> Vec<usize> {
     let mut indices = Vec::new();
     for (idx, entry) in node.entries().iter().enumerate() {
-        if let Some(name) = entry.name() {
-            if name.value() == key {
-                indices.push(idx);
-            }
+        if let Some(name) = entry.name()
+            && name.value() == key
+        {
+            indices.push(idx);
         }
     }
     indices
@@ -219,6 +219,18 @@ pub fn update_or_insert_attr(node: &mut KdlNode, key: &str, value: KdlValue) {
     }
 }
 
+/// Update or insert an attribute from the untyped value representation,
+/// preserving specialized rendering such as bare identifiers.
+pub fn update_or_insert_attr_value(node: &mut KdlNode, key: &str, value: &Value) {
+    if let Some(idx) = attr_entry_indices(node, key).into_iter().next() {
+        update_entry_from_value(&mut node.entries_mut()[idx], value);
+    } else {
+        let mut entry = crate::value_to_kdl_entry(value);
+        entry.set_name(Some(key.to_string()));
+        node.entries_mut().push(entry);
+    }
+}
+
 pub fn update_or_insert_positional(node: &mut KdlNode, pos: usize, value: KdlValue) {
     if let Some(idx) = arg_entry_index(node, pos) {
         update_entry_value(&mut node.entries_mut()[idx], value);
@@ -238,6 +250,28 @@ pub fn update_or_insert_positional(node: &mut KdlNode, pos: usize, value: KdlVal
     node.entries_mut().insert(insert_at, KdlEntry::new(value));
 }
 
+/// Update or insert a positional entry from the untyped value representation,
+/// preserving specialized rendering such as bare identifiers.
+pub fn update_or_insert_positional_value(node: &mut KdlNode, pos: usize, value: &Value) {
+    if let Some(idx) = arg_entry_index(node, pos) {
+        update_entry_from_value(&mut node.entries_mut()[idx], value);
+        return;
+    }
+
+    let mut last_positional = None;
+    for (idx, entry) in node.entries().iter().enumerate() {
+        if entry.name().is_none() {
+            last_positional = Some(idx);
+        }
+    }
+    let insert_at = match last_positional {
+        Some(last_idx) => last_idx + 1,
+        None => 0,
+    };
+    node.entries_mut()
+        .insert(insert_at, crate::value_to_kdl_entry(value));
+}
+
 pub fn remove_positional_entry(node: &mut KdlNode, pos: usize) {
     if let Some(idx) = arg_entry_index(node, pos) {
         node.entries_mut().remove(idx);
@@ -249,4 +283,10 @@ pub fn update_entry_value(entry: &mut KdlEntry, value: KdlValue) {
     if let Some(fmt) = entry.format_mut() {
         fmt.value_repr = value.to_string();
     }
+}
+
+/// Update an entry from an untyped value while retaining its rendering intent.
+pub fn update_entry_from_value(entry: &mut KdlEntry, value: &Value) {
+    update_entry_value(entry, crate::value_to_kdl(value));
+    crate::render::apply_value_repr(entry, value);
 }

@@ -155,12 +155,8 @@ source third *one tag=local-a tag=local-b
     let tags = |node: &kdl_config::KdlNode| {
         node.entries()
             .iter()
-            .filter_map(|entry| {
-                entry
-                    .name()
-                    .is_some_and(|name| name.value() == "tag")
-                    .then(|| entry.value().clone())
-            })
+            .filter(|&entry| entry.name().is_some_and(|name| name.value() == "tag"))
+            .map(|entry| entry.value().clone())
             .collect::<Vec<_>>()
     };
     assert_eq!(
@@ -353,6 +349,32 @@ fn file_imports_are_transitive_and_diamond_deduplicated() {
             provider: "cas".into()
         }
     );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn imported_values_report_the_library_path_and_location() {
+    let dir = temp_dir("import-diagnostics");
+    let library = dir.join("shared.kdl");
+    let main = dir.join("main.kdl");
+    std::fs::write(&library, "\n\n&defaults source provider=42\n").unwrap();
+    std::fs::write(&main, "@import \"shared.kdl\"\nsource app *defaults\n").unwrap();
+
+    let error = parse_file::<TypedSource>(&main).expect_err("provider must be a string");
+    let message = error.to_string();
+    assert!(
+        message.contains(&library.display().to_string()),
+        "missing imported source path: {message}"
+    );
+    assert!(
+        message.contains(":3:"),
+        "missing imported source line: {message}"
+    );
+    assert!(
+        !message.contains(&format!("{}:2:", main.display())),
+        "reported the fragment use site instead of its definition: {message}"
+    );
+
     std::fs::remove_dir_all(dir).unwrap();
 }
 

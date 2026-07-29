@@ -11,10 +11,10 @@
 | `KdlNode` | struct, tagged enum | `KdlDecode`, `KdlRender`, `KdlUpdate`, `KdlSchema` |
 | `KdlValue` | unit enum, newtype struct | `FromKdlValue`, `KdlSchema` |
 | `KdlChoice` | enum (variant = node name) | `KdlDecode`, `KdlRender`, `KdlUpdate`, `KdlSchema` |
-| `Kdl` | any | Auto-selects: unit enum→Value, newtype enum→Choice, struct→Node. Override with `#[kdl(node)]` / `#[kdl(value)]` / `#[kdl(choice)]` / `#[kdl(schema)]`. |
+| `Kdl` | struct, enum, or schema-only union | Defaults to Node. Select Value or Choice with `#[kdl(value)]` / `#[kdl(choice)]`; unions require `#[kdl(schema)]`. |
 | `KdlSchema` | any | `KdlSchema` only |
 | `KdlMerge` | struct | `DeepMerge` |
-| `KdlPartial` | struct (all `Option` fields) | `PartialConfig<T>` (requires `#[kdl(partial_for = "T")]`) |
+| `KdlPartial` | struct | Auto-generates a recursive `*Partial` mirror, or implements an explicit mirror with `#[kdl(partial_for = "T")]` |
 
 ---
 
@@ -24,7 +24,7 @@ All inside `#[kdl(...)]` on the struct.
 
 | Attribute | Syntax | Values | Default |
 |---|---|---|---|
-| `node` | `node = "name"` or bare `node` | string | struct name |
+| `node` | `node = "name"` or bare `node` | string | no name constraint; bare `node` selects mode only |
 | `rename_all` | `= "strategy"` | `kebab-case` `snake_case` `lowercase` `UPPERCASE` `none` | `none` |
 | `default_placement` | `= "mode"` | `exhaustive` `attr` `value` `child` | `exhaustive` |
 | `default_bool` | `= "mode"` | `presence+value` `value-only` `presence-only` | `presence+value` |
@@ -215,6 +215,9 @@ Required errors:
 | `skip` | Ignore entirely (parse + render). Field must be defaultable. |
 | `skip_serializing_if = "path"` | Skip render if `fn(&T) -> bool` returns true |
 | `no_skip_serialize` | Override struct-level `skip_serialize_none` / `skip_serialize_empty_collections` |
+| `sort = "canonical"` | Compatibility ordering: sorted attrs, then sorted scalar and structured child groups |
+| `sort = "declaration"` | Rust declaration order within each KDL structural level |
+| `sort = "lexicographical"` | Sort attrs and all children by rendered KDL name |
 | `required` | Field must be present (error if missing) |
 | `optional` | Field may be absent (explicit; default for `Option`, `Vec`) |
 
@@ -324,7 +327,7 @@ Signature: `fn(&Self) -> Result<(), String>`. Runs after all field validations.
 
 ### 7.2 KdlPartial
 
-`#[derive(KdlPartial)]` with `#[kdl(partial_for = "BaseType")]`. All fields must be `Option<T>`. `apply_to(base)`: `Some` replaces, `None` preserves.
+`#[derive(KdlPartial)]` on a base struct generates a recursive `BaseTypePartial` mirror and `PartialConfig<BaseType>`. Use `#[kdl(partial = "whole")]` for child leaves that should replace rather than recurse. The explicit mirror form remains available with `#[kdl(partial_for = "BaseType")]`; its fields must be `Option<T>`, where `Some` replaces and `None` preserves.
 
 ---
 
@@ -332,9 +335,10 @@ Signature: `fn(&Self) -> Result<(), String>`. Runs after all field validations.
 
 | Type | KDL value | Constraint |
 |---|---|---|
-| `Duration` | `"500ms"` `"30s"` `"5m"` `"2h"` `"1d"` or raw ms integer | > 0 |
+| `Duration` | `"500ms"` `"30s"` `"5m"` `"2h"` `"1d"` or raw ms integer | >= 0 |
 | `Weight` | float | `[0.0, 1.0]` |
 | `PositiveCount` | integer | `> 0` (NonZeroU32) |
+| `Identifier` | bare string identifier | Must be legal KDL bare syntax; renders without quotes |
 | `Scalar<T>` | positional value | Generic scalar wrapper for map values |
 
 ---

@@ -2,7 +2,10 @@
 
 Strongly-typed configuration from KDL documents.
 
-`kdl-config` allows you to define your configuration structure using Rust structs and automatically parse KDL documents into those structs. It supports attributes, arguments, children, and more, with highly customizable mappings. Built on [KDL 6.5.0](https://kdl.dev/).
+`kdl-config` maps KDL documents to Rust structs and enums through derive
+macros. It supports attributes, arguments, child nodes, validation, rendering,
+round-trip updates, and layered configuration. It requires Rust 1.88 or newer
+and uses [KDL 6.5.0](https://kdl.dev/).
 
 ## Installation
 
@@ -10,13 +13,13 @@ Add the following to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-kdl-config = "0.1.0"
+kdl-config = "0.4.0"
 ```
 
 Optional features:
 
 - `regex` (default) — enables runtime `pattern` validation via the `regex` crate.
-- `serde` — enables `Serialize` and `Deserialize` derives on built-in newtypes (`Duration`, `Weight`, `PositiveCount`, `Scalar`).
+- `serde` — enables `Serialize` and invariant-preserving `Deserialize` support on built-in newtypes (`Duration`, `Weight`, `PositiveCount`, `Identifier`, `Scalar`).
 
 ## Quick Start
 
@@ -143,7 +146,8 @@ Users only need to depend on `kdl-config`; derive macros are re-exported automat
 - **Schema Generation**: Generate KDL schema metadata for your types with `KdlSchema`.
 - **Deny Unknown**: Reject unrecognized attributes and children with `deny_unknown`.
 - **Path Re-rooting**: Decode fields from nested paths with `path = "a.b"` or `path = "/a.b"`.
-- **Built-in Newtypes**: `Duration`, `Weight`, `PositiveCount`, and `Scalar<T>` for common config value patterns.
+- **Built-in Newtypes**: `Duration`, `Weight`, `PositiveCount`, `Identifier`, and `Scalar<T>` for common config value patterns.
+- **Configurable Field Ordering**: `#[kdl(sort = "canonical" | "declaration" | "lexicographical")]` controls canonical KDL field order.
 - **Serde Integration**: Optional `serde` feature for serialization/deserialization of built-in newtypes.
 
 ## Naming and Aliasing
@@ -201,7 +205,7 @@ struct Config {
 KDL example for the struct above:
 
 ```kdl
-config enabled no-enabled strict=#true fast
+config enabled strict=#true fast
 ```
 
 ## Positional Lists
@@ -560,11 +564,21 @@ struct Server {
 - `#[kdl(merge = "append")]`
 - `#[kdl(merge(func = "path"))]`
 
-It also works on **enums** (the only sane default for a sum type is "other replaces self"; override with `#[kdl(merge(func = "..."))]`), and treats `#[kdl(skip)]` fields as `keep` so derived/runtime state need not implement `DeepMerge`.
+It also works on **enums**. By default, the incoming variant replaces the
+current variant; `#[kdl(merge(func = "..."))]` can provide different behavior.
+Fields marked `#[kdl(skip)]` use `keep`, so derived or runtime state does not
+need to implement `DeepMerge`.
 
 `KdlPartial` has two forms:
 
-1. **Auto (recommended):** derive it on the *base* struct (no `partial_for`). It generates a sibling `*Partial` type and its `PartialConfig` impl, recursively. The generated mirror decides each field by placement: value/attr/flag leaves become `Option<T>` (overwrite-if-set); child structs recurse into their own `*Partial` (sub-field-granular merge); `Vec` honors `merge = "append"`; maps merge by key; `#[kdl(skip)]` fields are omitted and filled from the base. A child-placed **enum** (or any leaf that should not recurse) is forced to a leaf with `#[kdl(partial = "whole")]`.
+1. **Generated:** derive it on the base struct without `partial_for`. The derive
+   generates a sibling `*Partial` type and its recursive `PartialConfig`
+   implementation. Value, attribute, and flag leaves become `Option<T>` and
+   replace a value when set. Child structs recurse into their own `*Partial`
+   types. A `Vec` honors `merge = "append"`, maps merge by key, and
+   `#[kdl(skip)]` fields are omitted and filled from the base. Mark a
+   child-placed enum, or another non-recursive leaf, with
+   `#[kdl(partial = "whole")]`.
 
 ```rust
 use kdl_config::merge::PartialConfig;
@@ -580,7 +594,7 @@ struct Answer {
 // `provider` leaves `model` and `agentic` untouched.
 ```
 
-2. **Explicit:** the original hand-written mirror, still supported as an opt-in:
+2. **Explicit:** provide a hand-written mirror with `partial_for`:
 
 ```rust
 use kdl_config::merge::PartialConfig;
@@ -636,13 +650,67 @@ struct Config {
 | `Duration` | Parses duration strings (e.g., `"500ms"`, `"30s"`, `"5m"`, `"2h"`, `"1d"`) or raw millisecond integers. |
 | `Weight` | A float in the range `0.0..=1.0`. |
 | `PositiveCount` | A non-zero `u32` (`NonZeroU32`). |
+| `Identifier` | A validated string that always renders as a bare KDL identifier, without quotation marks. |
 
-All newtypes implement `KdlDecode`, `KdlRender`, `FromKdlValue`, and `KdlSchema`. When the `serde` feature is enabled, they also derive `Serialize` and `Deserialize`.
+All newtypes implement `KdlDecode`, `KdlRender`, `FromKdlValue`, and `KdlSchema`. When the `serde` feature is enabled, they also support `Serialize` and invariant-preserving `Deserialize`.
+
+Use `#[kdl(scalar)]` when an `Identifier` is a field of a derived node, as with
+other custom scalar types:
+
+```rust
+use kdl_config::{Identifier, KdlNode};
+
+#[derive(KdlNode)]
+#[kdl(node = "config")]
+struct Config {
+    #[kdl(attr, scalar)]
+    mode: Identifier,
+}
+
+let config = Config {
+    mode: Identifier::new("fast-mode")?,
+};
+assert_eq!(kdl_config::to_kdl(&config, "config"), "config mode=fast-mode");
+# Ok::<(), kdl_config::newtypes::IdentifierError>(())
+```
+
+## Field Ordering
+
+Use the struct-level `sort` attribute to control canonical rendering:
+
+```rust
+use kdl_config::KdlNode;
+
+#[derive(KdlNode)]
+#[kdl(node = "config", sort = "declaration")]
+struct Config {
+    #[kdl(attr)]
+    zebra: String,
+    #[kdl(attr)]
+    alpha: String,
+}
+```
+
+Supported policies:
+
+| Policy | Behavior |
+| --- | --- |
+| `canonical` | Compatibility default: properties are sorted; scalar value children precede structured children, with each group sorted by name. |
+| `declaration` | Preserves Rust field declaration order within each KDL structural level. |
+| `lexicographical` | Sorts properties and all child fields together by their rendered KDL names. |
+
+Positional fields and presence flags retain their header categories, and
+positionals always retain their explicit indexes. Map entries
+retain their collection-specific contract: `HashMap` is deterministically
+key-sorted, while ordered collections preserve their own iteration order.
+Round-trip updates continue to preserve authored source order; `sort` controls
+canonical rendering through `KdlRender`, `KdlEncode`, `to_kdl`, and
+`to_kdl_with_config`.
 
 ## Layered Configs
 
 Load and merge multiple KDL layers (later layers override earlier ones) with `KdlLoader`.
-Modifiers on node names control merge behavior: `+name` appends, `-name` removes, and `!name` replaces.
+Modifiers on node names control merge behavior: `+name` appends, `-name` removes, `!name` replaces, and `~name` explicitly merges by name. Without a modifier, a later same-name node overlays the earlier node recursively: later arguments and attributes replace earlier values, while child nodes merge by name.
 
 ```rust
 use kdl_config::loader::KdlLoader;
@@ -684,6 +752,15 @@ let updated = parsed.to_kdl().unwrap();
 ```
 
 Fragment-aware round-trip updates are also supported via `to_kdl_fragment_aware()`, which pushes changes back into fragment definitions when safe.
+
+## Contributing
+
+See [CONTRIBUTING.md](https://github.com/bryanmatteson/kdl-config/blob/main/CONTRIBUTING.md)
+for development checks,
+[RELEASING.md](https://github.com/bryanmatteson/kdl-config/blob/main/RELEASING.md)
+for the two-crate publish order, and
+[SECURITY.md](https://github.com/bryanmatteson/kdl-config/blob/main/SECURITY.md)
+for private vulnerability reporting.
 
 ## License
 

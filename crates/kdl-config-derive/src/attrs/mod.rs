@@ -33,6 +33,6 @@ pub use type_utils::{
 #[allow(unused_imports)]
 pub use types::{
     BoolMode, ChildrenMapKind, CollectionMode, CollectionSpec, ConflictPolicy, DefaultLiteral,
-    DefaultPlacement, DefaultSpec, FlagStyle, InjectOpt, RenameStrategy, RenderPlacement,
-    SchemaTypeOverride, SelectOpts, SelectSpec, SelectorAst, ValidationRule,
+    DefaultPlacement, DefaultSpec, FieldOrder, FlagStyle, InjectOpt, RenameStrategy,
+    RenderPlacement, SchemaTypeOverride, SelectOpts, SelectSpec, SelectorAst, ValidationRule,
 };

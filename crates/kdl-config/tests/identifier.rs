@@ -1,0 +1,69 @@
+use kdl_config::{
+    FromKdlValue, Identifier, KdlNode, KdlValue, Scalar, parse_str, parse_str_roundtrip, to_kdl,
+};
+
+#[derive(Debug, Clone, PartialEq, KdlNode)]
+#[kdl(node = "config")]
+struct IdentifierConfig {
+    #[kdl(attr, scalar)]
+    mode: Identifier,
+    #[kdl(value, scalar)]
+    backend: Identifier,
+}
+
+#[test]
+fn identifier_renders_bare_in_every_scalar_shape() {
+    let identifier = Identifier::new("alpha-beta_1").unwrap();
+    assert_eq!(to_kdl(&identifier, "kind"), "kind alpha-beta_1");
+    assert_eq!(
+        to_kdl(&Scalar::new(identifier.clone()), "kind"),
+        "kind alpha-beta_1"
+    );
+
+    let config = IdentifierConfig {
+        mode: identifier,
+        backend: Identifier::new("local").unwrap(),
+    };
+    assert_eq!(
+        to_kdl(&config, "config"),
+        "config mode=alpha-beta_1 {\n    backend local\n}"
+    );
+
+    for value in ["über", "+target", ".profile", "has.dot"] {
+        let identifier = Identifier::new(value).unwrap();
+        let rendered = to_kdl(&identifier, "kind");
+        assert_eq!(rendered, format!("kind {value}"));
+        assert_eq!(parse_str::<Identifier>(&rendered).unwrap().as_str(), value);
+    }
+}
+
+#[test]
+fn identifier_decodes_bare_or_quoted_but_rejects_non_identifiers() {
+    let bare = parse_str::<IdentifierConfig>("config mode=fast { backend local }").unwrap();
+    assert_eq!(bare.mode.as_str(), "fast");
+    assert_eq!(bare.backend.as_str(), "local");
+
+    let quoted =
+        parse_str::<IdentifierConfig>(r#"config mode="fast" { backend "local" }"#).unwrap();
+    assert_eq!(quoted, bare);
+
+    assert!(parse_str::<IdentifierConfig>(r#"config mode="two words" { backend local }"#).is_err());
+    assert!(Identifier::from_value(&KdlValue::Integer(1)).is_none());
+}
+
+#[test]
+fn identifier_roundtrip_updates_remove_quotes() {
+    let source = "config mode=\"old\" {\n    backend \"remote\"\n}\n";
+    let mut parsed = parse_str_roundtrip::<IdentifierConfig>(source).unwrap();
+    parsed.value_mut().mode = Identifier::new("new-mode").unwrap();
+    parsed.value_mut().backend = Identifier::new("local").unwrap();
+
+    let rendered = parsed.to_kdl().unwrap();
+    assert!(rendered.contains("mode=new-mode"));
+    assert!(rendered.contains("backend local"));
+    assert!(!rendered.contains("\"new-mode\""));
+    assert!(!rendered.contains("\"local\""));
+
+    let reparsed = parse_str::<IdentifierConfig>(&rendered).unwrap();
+    assert_eq!(reparsed, *parsed.value());
+}

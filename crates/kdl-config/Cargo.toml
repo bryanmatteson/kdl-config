@@ -2,9 +2,15 @@
     name                 = "kdl-config"
     version.workspace    = true
     edition.workspace    = true
+    rust-version.workspace = true
     authors.workspace    = true
     license.workspace    = true
     repository.workspace = true
+    homepage.workspace   = true
+    documentation.workspace = true
+    readme.workspace     = true
+    keywords.workspace   = true
+    categories.workspace = true
     description          = "Runtime library for kdl-config, providing trait definitions and parsing logic."
 
 [features]
@@ -22,3 +28,9 @@
 [dev-dependencies]
     proptest = "1"
     trybuild = "1"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
