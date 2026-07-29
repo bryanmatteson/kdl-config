@@ -13,7 +13,7 @@ Add the following to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-kdl-config = "0.4.0"
+kdl-config = "0.4.1"
 ```
 
 Optional features:
@@ -654,25 +654,45 @@ struct Config {
 
 All newtypes implement `KdlDecode`, `KdlRender`, `FromKdlValue`, and `KdlSchema`. When the `serde` feature is enabled, they also support `Serialize` and invariant-preserving `Deserialize`.
 
-Use `#[kdl(scalar)]` when an `Identifier` is a field of a derived node, as with
-other custom scalar types:
+The derive recognizes `Identifier` as a scalar field type. Registry collections
+may also use it as the key type to render their key argument without quotes:
 
 ```rust
 use kdl_config::{Identifier, KdlNode};
 
 #[derive(KdlNode)]
-#[kdl(node = "config")]
-struct Config {
-    #[kdl(attr, scalar)]
-    mode: Identifier,
+#[kdl(node = "node")]
+struct Node {
+    #[kdl(attr)]
+    description: String,
 }
 
+#[derive(KdlNode)]
+#[kdl(node = "config")]
+struct Config {
+    #[kdl(attr)]
+    mode: Identifier,
+    #[kdl(registry, container = "node")]
+    nodes: std::collections::BTreeMap<Identifier, Node>,
+}
+
+let mut nodes = std::collections::BTreeMap::new();
+nodes.insert(
+    Identifier::new("n_23a6d70e")?,
+    Node { description: "kept".into() },
+);
 let config = Config {
     mode: Identifier::new("fast-mode")?,
+    nodes,
 };
-assert_eq!(kdl_config::to_kdl(&config, "config"), "config mode=fast-mode");
+assert!(kdl_config::to_kdl(&config, "config")
+    .contains("node n_23a6d70e description=\"kept\""));
 # Ok::<(), kdl_config::newtypes::IdentifierError>(())
 ```
+
+String registry keys continue to render as quoted strings. `Identifier` keys
+accept quoted or bare input, validate that the text is legal bare KDL syntax,
+and render canonically as `node identifier`.
 
 ## Field Ordering
 

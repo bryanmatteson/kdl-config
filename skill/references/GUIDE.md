@@ -11,8 +11,10 @@
 - **Deep merging** — layer configs with per-field merge policies (`DeepMerge`)
 - **Partial overlays** — apply sparse option-wrapped configs onto base configs (`PartialConfig<T>`)
 - **Validation** — declarative field, collection, cross-field, and struct-level constraints
+- **Built-in newtypes** — `Identifier`, `Duration`, `Weight`, `PositiveCount`, `Scalar<T>`
+- **Field ordering** — `sort = "canonical" | "declaration" | "lexicographical"` for canonical dumps
 - **Fragments** — reusable KDL template blocks expanded before typed parsing
-- **Layered loading** — stack multiple config files with merge modifiers (`+`, `-`, `!`, `~`)
+- **Layered loading** — stack multiple config files with recursive overlays and merge modifiers (`+`, `-`, `!`, `~`)
 
 The crate maps human-authored KDL to strongly typed Rust configuration and
 renders those values without discarding author intent.
@@ -281,9 +283,14 @@ Omit empty `Vec`, `HashMap`, and similar collection fields when rendering.
 
 Positional indexes and collection element ordering remain authoritative.
 Round-trip updates preserve authored source order; this option controls
-canonical serialization.
+canonical serialization through `KdlRender`, `KdlEncode`, `to_kdl`, and
+`to_kdl_with_config`.
 
-Use this to avoid noisy serializer-looking output.
+Advice:
+- Prefer `"declaration"` when the Rust field order is the intended human-authored order.
+- Keep `"canonical"` for compatibility with existing dumps that expect sorted attrs/children.
+- Use `"lexicographical"` only when a fully name-sorted surface is the design goal.
+- Do not rely on `sort` to stabilize round-trip edits; authored order is preserved there.
 
 ### `deny_unknown`
 
@@ -831,13 +838,18 @@ server port=8080
 ```
 
 Use this for validated domain types such as:
-- `Port(u16)`
+- `Port(u16)` via `try_from = "i64"` when the domain wrapper is custom
 - `Percent(f64)`
-- `Weight(f64)`
-- `Identifier(String)`
 - `Slug(String)`
 - bounded integer newtypes
 - URL-like wrappers with validation
+
+Prefer built-in newtypes when they already fit:
+- `kdl_config::Identifier` for bare KDL identifiers and registry keys
+- `Weight` for finite `0.0..=1.0`
+- `Duration`, `PositiveCount`
+
+Do not hand-roll an `Identifier(String)` newtype just to strip quotes; use the crate type.
 
 ### Choosing `from` vs `try_from`
 
@@ -946,13 +958,14 @@ Use this for:
 
 When layered loading is active, node prefixes carry meaning:
 
+- unmarked same-name nodes recursively overlay earlier layers
 - `+node` — append
 - `-node` — remove
 - `!node` — replace
 - `~node` — flatten/merge into target
 
-Use these only when the config system supports merge-aware layering. Keep them
-out of single-file examples unless layering is part of the design.
+Use explicit modifiers when overlay is not enough. Keep them out of
+single-file examples unless layering is part of the design.
 
 ---
 
@@ -975,9 +988,13 @@ Typical examples:
 Use when one field constrains another.
 
 Typical examples:
-- `min_port <= max_port`
+- `min_port <= max_port` on matching numeric types
 - timeout relationships
 - one field must exist in another collection
+
+Both sides of numeric comparisons must share the **same Rust type**. Prefer
+native widths such as `u16` / `i32` over forcing everything through `i64` /
+`f64` just for validation. NaN and other incomparable values fail explicitly.
 
 ### Struct-Level Validation
 
@@ -988,6 +1005,35 @@ Use for richer invariants that do not fit neatly on one field.
 Use `post_decode` when you want to normalize or fill derived state.
 
 Use `validate` when you want to reject invalid final state.
+
+---
+
+## Built-in Newtypes
+
+| Type | Use when | Advice |
+|---|---|---|
+| `Identifier` | Values and registry keys that must render as bare KDL identifiers | Recognized as scalar-like by the derive. Rejects strings that need quotes. |
+| `Duration` | Human time budgets and timeouts | Accepts `"500ms"` / `"30s"` / … or raw ms integers. |
+| `Weight` | Finite unit interval | Enforces finite `0.0..=1.0` on decode and serde deserialize. |
+| `PositiveCount` | Counts that cannot be zero | NonZeroU32 wrapper. |
+| `Scalar<T>` | Map / registry scalar value nodes | Use when the map value itself is a scalar shape. |
+
+```rust
+use kdl_config::{Identifier, KdlNode};
+
+#[derive(KdlNode)]
+#[kdl(node = "config")]
+struct Config {
+    #[kdl(attr, scalar)]
+    mode: Identifier,
+}
+```
+
+```kdl
+config mode=fast-mode
+```
+
+Integer fields may use `i8`, `i16`, `isize`, `u8`, and `u16` directly; `u128` is unsupported.
 
 ---
 
@@ -1020,6 +1066,9 @@ Use these rules when designing or reviewing a KDL surface:
 12. Prefer `rename_all = "kebab-case"` for user-facing config.
 13. Use `deny_unknown` on strict user-authored config surfaces.
 14. Use `from` / `try_from` to keep KDL simple while keeping Rust domain types strong.
+15. Use `Identifier` for bare vocabulary tokens and registry keys.
+16. Prefer `sort = "declaration"` when canonical dumps should follow the type's authored order.
+17. Keep cross-field numeric comparisons on matching native widths (`u16` with `u16`, not mixed).
 
 ---
 
@@ -1033,8 +1082,10 @@ Use these rules when designing or reviewing a KDL surface:
 - Treating aliases as peer style choices instead of compatibility bridges
 - Using `presence-only` bools where explicit false is important
 - Forgetting that merge modifiers only make sense in layered systems
-- Avoiding domain newtypes because “KDL only has strings and ints” instead of using `from` / `try_from`
+- Avoiding domain newtypes because “KDL only has strings and ints” instead of using `from` / `try_from` or built-ins
+- Hand-rolling identifier wrappers instead of `kdl_config::Identifier`
 - Designing KDL that looks like a serializer dump instead of something a person would author
+- Expecting `sort` to rewrite round-trip source order
 
 ---
 

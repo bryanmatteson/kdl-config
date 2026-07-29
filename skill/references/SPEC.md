@@ -32,11 +32,14 @@ All inside `#[kdl(...)]` on the struct.
 | `default_conflict` | `= "policy"` | `error` `first` `last` `append` | `error` |
 | `skip_serialize_none` | bare or `= bool` | — | off |
 | `skip_serialize_empty_collections` | bare or `= bool` | — | off |
+| `sort` | `= "policy"` | `canonical` `declaration` `lexicographical` | `canonical` |
 | `deny_unknown` | bare | — | off |
 | `fragments` | `= bool` | `true` `false` | on |
 | `validate` | `validate(func = "path")` or `validate(func("path"))` | fn path | — |
 | `post_decode` | `= "path"` or `post_decode(func = "path")` | fn path | — |
 | `schema(...)` | nested: `name`, `description`/`desc`, `deny_unknown`, `allow_unknown` | — | — |
+
+`sort` controls **canonical render order only** (`KdlRender`, `KdlEncode`, `to_kdl`). Round-trip updates preserve authored source order. Positionals keep their indexes; `HashMap` remains key-sorted; ordered collections keep iteration order.
 
 **Tagged enum only:**
 
@@ -74,7 +77,7 @@ All inside `#[kdl(...)]` on the struct.
 | `child` | `node { child_name … }` | Single child node |
 | `children` | `node { name …\n name … }` | `Vec<T>` of same-name children. Use `name = "…"` for the child node name. |
 | `children_any` / `choice` | `node { any_name … }` | Children of any name (choice enum) |
-| `registry` | `node { container "key" … }` | `HashMap<String, T>` or `Vec<(String, T)>`. **Requires** `container = "node_name"`. Default key: first positional arg. |
+| `registry` | `node { container key … }` | `HashMap<K, T>`, `BTreeMap<K, T>`, or `Vec<(K, T)>`, where `K` is `String` or `Identifier`. **Requires** `container = "node_name"`. Default key: first positional arg. `String` renders quoted; `Identifier` renders bare. |
 | `children_map` | (see §3.5) | Mapped children collection |
 | `flatten` | (fields inline on parent) | Inlines nested struct's fields into parent node |
 | `modifier` | `+node` / `-node` / `!node` / `~node` | Captures merge modifier prefix. Type: `Modifier` or `Option<Modifier>`. At most one per struct. |
@@ -215,11 +218,10 @@ Required errors:
 | `skip` | Ignore entirely (parse + render). Field must be defaultable. |
 | `skip_serializing_if = "path"` | Skip render if `fn(&T) -> bool` returns true |
 | `no_skip_serialize` | Override struct-level `skip_serialize_none` / `skip_serialize_empty_collections` |
-| `sort = "canonical"` | Compatibility ordering: sorted attrs, then sorted scalar and structured child groups |
-| `sort = "declaration"` | Rust declaration order within each KDL structural level |
-| `sort = "lexicographical"` | Sort attrs and all children by rendered KDL name |
 | `required` | Field must be present (error if missing) |
 | `optional` | Field may be absent (explicit; default for `Option`, `Vec`) |
+
+Field ordering is struct-level only: see `sort` in §2.
 
 ### 3.9 Type Conversion
 
@@ -273,9 +275,17 @@ Both work with `Option<T>` and `Vec<T>` (conversion applies per element). Cannot
 
 Signature: `fn(&Self) -> Result<(), String>`. Runs after all field validations.
 
-### 4.3 Option Semantics
+### 4.3 Cross-Field Comparison Semantics
 
-`Option<T>` fields skip all validation when `None`. Cross-field validation skips when either side is `None`.
+Numeric comparison rules (`lt` / `lte` / `gt` / `gte` / `eq` / `neq`) require **exact same Rust field types** and compare via `PartialOrd` (no `f64` coercion), so large integers keep precision. Mismatched types are a compile-time error. Incomparable values such as NaN are rejected with an explicit error.
+
+### 4.4 Option Semantics
+
+`Option<T>` fields skip all field-level validation when `None`. Cross-field validation skips when either side is `None`. `Option<Vec<T>>` count validation skips when `None`; `Some([])` is validated normally.
+
+### 4.5 Incompatible Rules
+
+Wrong rule families for a field type are compile-time errors (for example numeric rules on `String`, string rules on integers, scalar rules on `bool`). Without the `regex` feature, `pattern` decoding fails explicitly rather than silently accepting.
 
 ---
 
@@ -336,10 +346,12 @@ Signature: `fn(&Self) -> Result<(), String>`. Runs after all field validations.
 | Type | KDL value | Constraint |
 |---|---|---|
 | `Duration` | `"500ms"` `"30s"` `"5m"` `"2h"` `"1d"` or raw ms integer | >= 0 |
-| `Weight` | float | `[0.0, 1.0]` |
+| `Weight` | float | finite `[0.0, 1.0]`; serde `Deserialize` enforces the same |
 | `PositiveCount` | integer | `> 0` (NonZeroU32) |
-| `Identifier` | bare string identifier | Must be legal KDL bare syntax; renders without quotes |
+| `Identifier` | bare string identifier | Must be legal KDL bare syntax; always renders unquoted. The derive treats it as scalar-like, including as a registry key. |
 | `Scalar<T>` | positional value | Generic scalar wrapper for map values |
+
+Every `KdlRender` type also implements `KdlEncode` via a blanket impl.
 
 ---
 
@@ -365,7 +377,7 @@ Fragments expand **before** root wrapping and typed parsing. Registry keys are `
 
 `KdlLoader::new().add_layer("a.kdl").add_layer("b.kdl").load::<T>()`
 
-Later layers override earlier via deep merge. Child-node merge modifiers:
+Later layers override earlier via deep merge. Without a modifier, a later same-name node **recursively overlays** the earlier node: later args/attrs replace earlier values, and children merge by name. Explicit modifiers retain their semantics:
 
 | Prefix | Effect |
 |---|---|
@@ -373,6 +385,8 @@ Later layers override earlier via deep merge. Child-node merge modifiers:
 | `-` | Remove all with this name |
 | `!` | Replace all with this name |
 | `~` | Flatten (merge by name into existing) |
+
+Diagnostics include source filenames for file and imported-fragment errors. `NodeLocation` carries an optional source path.
 
 ---
 
@@ -440,13 +454,16 @@ Modifiers prefix the node name: `+node`, `-node`, `!node`.
 | Rust type | KDL value type |
 |---|---|
 | `String` | string |
-| `i8`–`i128`, `u8`–`u64`, `usize` | integer |
+| `i8`–`i128`, `u8`–`u64`, `isize`, `usize` | integer |
 | `f32`, `f64` | float |
 | `bool` | boolean |
 | `PathBuf` | string |
+| `Identifier` | bare identifier |
 | `Vec<T>` | repeated values/nodes |
 | `Option<T>` | present or absent |
 | `HashMap<K, V>` | registry/children_map nodes |
+
+`u128` fields are rejected: KDL integers are signed `i128` and cannot represent the full `u128` range.
 
 ---
 
@@ -460,6 +477,10 @@ Modifiers prefix the node name: `+node`, `-node`, `!node`.
 - Multiple defaults (`default` + `default_fn`)
 - `from` + `try_from` simultaneously
 - `select(…)` + `selector = …` simultaneously
-- Invalid enum string for any mode attribute
+- Invalid enum string for any mode attribute (including invalid `sort`)
+- Unknown `#[kdl(...)]` keys or wrong literal shapes
+- `u128` fields
+- Incompatible validation rule/type combinations
+- Cross-field numeric comparisons between mismatched field types
 - `default = <non-literal>` (only int, float, bool, string accepted)
 - `positional = "bad"` (only integer or `"rest"`/`"*"`)

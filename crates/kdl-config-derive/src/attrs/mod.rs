@@ -27,8 +27,8 @@ pub use parse::{
 };
 pub use type_utils::{
     extract_btreemap_types, extract_children_map_types, extract_hashmap_types, extract_inner_type,
-    extract_registry_vec_value, is_bool_type, is_numeric_type, is_option_type, is_string_type,
-    is_value_type,
+    extract_registry_vec_types, extract_registry_vec_value, is_bool_type, is_numeric_type,
+    is_option_type, is_string_type, is_value_type,
 };
 #[allow(unused_imports)]
 pub use types::{

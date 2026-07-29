@@ -980,7 +980,20 @@ fn generate_update_collection(
     let map_node_expr = map_node.as_ref().map(|s| quote! { #s });
     let selector = &collection.selector;
     let (key_ty, is_registry) = if matches!(collection.mode, CollectionMode::Registry { .. }) {
-        (None, true)
+        let key_ty = if field.is_hashmap {
+            crate::attrs::extract_hashmap_types(&field.ty)
+                .map(|(key_ty, _)| key_ty)
+                .expect("registry requires HashMap")
+        } else if field.is_btreemap {
+            crate::attrs::extract_btreemap_types(&field.ty)
+                .map(|(key_ty, _)| key_ty)
+                .expect("registry requires BTreeMap")
+        } else {
+            crate::attrs::extract_registry_vec_types(&field.ty)
+                .map(|(key_ty, _, _)| key_ty)
+                .expect("registry vec requires String or Identifier keys")
+        };
+        (Some(key_ty.clone()), true)
     } else {
         let (_kind, key_ty, _val_ty) = crate::attrs::extract_children_map_types(&field.ty)
             .expect("children_map requires HashMap<K, V>, BTreeMap<K, V>, or Vec<(K, V)>");
@@ -1139,12 +1152,7 @@ fn generate_collection_key_extract(
     match selector {
         SelectorAst::Arg(index) => {
             let idx = *index as usize;
-            if is_registry {
-                quote! {
-                    child.arg(#idx)
-                        .and_then(|v| v.as_string().map(|s| s.to_string()))
-                }
-            } else if let Some(key_ty) = key_ty_tokens {
+            if let Some(key_ty) = key_ty_tokens {
                 quote! {
                     child.arg(#idx)
                         .and_then(|v| ::kdl_config::convert_value_checked::<#key_ty>(
@@ -1160,13 +1168,7 @@ fn generate_collection_key_extract(
             }
         }
         SelectorAst::Attr(name) => {
-            if is_registry {
-                quote! {
-                    child
-                        .attr_values(#name)
-                        .and_then(|vals| if vals.len() == 1 { vals[0].as_string().map(|s| s.to_string()) } else { None })
-                }
-            } else if let Some(key_ty) = key_ty_tokens {
+            if let Some(key_ty) = key_ty_tokens {
                 quote! {
                     child
                         .attr_values(#name)

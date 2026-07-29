@@ -62,7 +62,7 @@ Similarly, `validate` inside `schema(validate(...))` merges with top-level `vali
 
 ### Numeric
 
-Apply to supported integer and float field types: `i8` through `i128`, `u8` through `u64`, `f32`, `f64`, `isize`, `usize`. Scalar numeric rule thresholds are represented as `f64`; same-type cross-field comparisons use `PartialOrd` directly, avoiding integer precision loss. NaN values are rejected with a clear error. `u128` fields are rejected by the derive because KDL integer values are signed `i128`.
+Apply to supported integer and float field types: `i8` through `i128`, `u8` through `u64`, `f32`, `f64`, `isize`, `usize`. Scalar numeric rule thresholds are represented as `f64`. Same-type cross-field comparisons use `PartialOrd` directly (no integer→`f64` coercion), avoiding precision loss above 2^53. Incomparable values such as NaN are rejected with a clear error. `u128` fields are rejected by the derive because KDL integer values are signed `i128`.
 
 | Rule | Example | Meaning | Boundary |
 | --- | --- | --- | --- |
@@ -218,13 +218,11 @@ membership item="beta" allowed="alpha" allowed="beta"  // ok: item exists in all
 membership item="gamma" allowed="alpha" allowed="beta" // error: "value must exist in 'allowed'"
 ```
 
-**Compile-time safety:** Referencing a field that doesn't exist is a compile-time error (the generated code references the field variable directly). Numeric comparison rules require both fields to be numeric types that implement `AsF64`.
+**Compile-time safety:** Referencing a field that doesn't exist is a compile-time error (the generated code references the field variable directly). Numeric comparison rules require **matching Rust field types**; mismatched pairs fail at compile time. Derived code uses exact same-type `PartialOrd` comparison via `run_typed_cross_field_validation`.
 
-> **Floating-point tolerance:** `equal_to` and `not_equal_to` use the relative
-> tolerance `2 × f64::EPSILON × max(|a|, |b|, 1.0)`. Values that differ by less
-> than about two ULP are considered equal. The tolerance scales with magnitude.
-> `less_than`, `greater_than`, and their `_or_equal` variants use exact
-> comparison.
+> **NaN and incomparable values:** If `partial_cmp` returns `None` (for example NaN), the comparison fails with an explicit cannot-be-compared error instead of silently passing.
+
+> **Floating-point equality:** Derived cross-field `equal_to` / `not_equal_to` use exact `PartialOrd` ordering. Prefer ranges or tolerances in a `func` validator when float noise is expected.
 
 **Option semantics for cross-field rules:** If either side of a cross-field rule is `Option<T>` and is `None`, the rule is **skipped entirely**. All four combinations are handled:
 - Both `None` -> skipped
@@ -358,7 +356,7 @@ Use this decision tree when adding validation to a config type:
 | Need | Use | Why |
 | --- | --- | --- |
 | Simple range, length, or sign check on one field | `validate(min = ..., max_len = ...)` | Declarative, zero boilerplate, shows up in schema |
-| One field must relate to another numerically | `validate(less_than = "other")` | Expresses the constraint directly on the field that must satisfy it |
+| One field must relate to another numerically | `validate(less_than = "other")` on matching types | Exact same-type `PartialOrd`; no integer precision loss |
 | A value must be a member of a collection field | `validate(exists_in = "other")` | Clearer than a custom func for membership checks |
 | Complex multi-field invariant | `validate(func = "check_fn")` on the **struct** | Has access to all fields via `&Self`; runs after construction |
 | Need to normalize/trim/canonicalize before checking | `post_decode(func = "normalize_fn")` | Runs before struct-level validation; gets `&mut Self` |
@@ -378,10 +376,14 @@ Use `validate` when you want to reject invalid final state.
 
 3. **Referencing KDL key names in cross-field rules** — Cross-field rules reference the **Rust field name**, not the renamed KDL key. If a field is `my_field` renamed to `my-field`, use `less_than = "my_field"`.
 
-4. **Forgetting `Option` semantics** — All validation is skipped when an `Option<T>` field is `None`. If you need to require a field's presence, mark it `required` separately.
+4. **Forgetting `Option` semantics** — All validation is skipped when an `Option<T>` field is `None`. Count validation on `Option<Vec<T>>` also skips when `None`. If you need to require a field's presence, mark it `required` separately.
 
-5. **Adding validation rules to `bool` fields** — Compiles fine but does nothing. Bool validation is a no-op.
+5. **Mixing validation rule families with the wrong type** — Numeric rules on strings, string rules on numbers, and scalar rules on `bool` are compile-time errors. Fix the rule or the field type.
 
-6. **Assuming byte length = character count** — `min_len`, `max_len`, and `len` use `.len()` (byte length). For multi-byte UTF-8 strings, byte length exceeds character count. Use `min_chars`, `max_chars`, or `chars` when the constraint is about visible characters.
+6. **Comparing mismatched cross-field types** — `min: i64` cannot use `less_than = "max"` when `max` is `u16`. Both sides must share the same Rust type.
 
-7. **Using `multiple_of = 0`** — This is a runtime error, not silently ignored. Always use a positive divisor.
+7. **Assuming byte length = character count** — `min_len`, `max_len`, and `len` use `.len()` (byte length). For multi-byte UTF-8 strings, byte length exceeds character count. Use `min_chars`, `max_chars`, or `chars` when the constraint is about visible characters.
+
+8. **Using `multiple_of = 0`** — This is a runtime error, not silently ignored. Always use a positive divisor.
+
+9. **Expecting `pattern` to no-op without `regex`** — Without the `regex` feature, decode reports that pattern validation requires `regex`; it never silently accepts.

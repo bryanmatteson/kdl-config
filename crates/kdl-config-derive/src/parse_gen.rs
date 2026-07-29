@@ -2190,6 +2190,7 @@ fn registry_key_extract(
     struct_name: &str,
     field_name: &str,
     kdl_key: &str,
+    key_ty: &syn::Type,
     child_ident: &Ident,
     key_val_ident: &Ident,
     key_ident: &Ident,
@@ -2213,14 +2214,13 @@ fn registry_key_extract(
                         "missing registry key",
                     )
                 })?;
-                let #key_ident = #key_val_ident.as_string().ok_or_else(|| {
-                    ::kdl_config::KdlConfigError::invalid_registry_key(
-                        #struct_name,
-                        #field_name,
-                        #kdl_key,
-                        "registry key must be a string",
-                    )
-                })?.to_string();
+                let #key_ident = ::kdl_config::convert_value_checked::<#key_ty>(
+                    #key_val_ident,
+                    #struct_name,
+                    #field_name,
+                    #kdl_key,
+                    ::kdl_config::Placement::Registry,
+                )?;
                 let mut #node_copy_ident = #consume_expr;
             }
         }
@@ -2247,14 +2247,13 @@ fn registry_key_extract(
                         "registry key attribute must have a single value",
                     ));
                 }
-                let #key_ident = #key_val_ident[0].as_string().ok_or_else(|| {
-                    ::kdl_config::KdlConfigError::invalid_registry_key(
-                        #struct_name,
-                        #field_name,
-                        #kdl_key,
-                        "registry key must be a string",
-                    )
-                })?.to_string();
+                let #key_ident = ::kdl_config::convert_value_checked::<#key_ty>(
+                    &#key_val_ident[0],
+                    #struct_name,
+                    #field_name,
+                    #kdl_key,
+                    ::kdl_config::Placement::Registry,
+                )?;
                 let mut #node_copy_ident = #consume_expr;
             }
         }
@@ -2279,14 +2278,13 @@ fn registry_key_extract(
                         quote! {
                             if #key_ident.is_none() {
                                 if let Some(#key_val_ident) = #child_ident.arg(#idx) {
-                                    let value = #key_val_ident.as_string().ok_or_else(|| {
-                                        ::kdl_config::KdlConfigError::invalid_registry_key(
-                                            #struct_name,
-                                            #field_name,
-                                            #kdl_key,
-                                            "registry key must be a string",
-                                        )
-                                    })?.to_string();
+                                    let value = ::kdl_config::convert_value_checked::<#key_ty>(
+                                        #key_val_ident,
+                                        #struct_name,
+                                        #field_name,
+                                        #kdl_key,
+                                        ::kdl_config::Placement::Registry,
+                                    )?;
                                     #key_ident = Some(value);
                                     #node_copy_ident = Some(#consume_expr);
                                 }
@@ -2310,14 +2308,13 @@ fn registry_key_extract(
                                             "registry key attribute must have a single value",
                                         ));
                                     }
-                                    let value = #key_val_ident[0].as_string().ok_or_else(|| {
-                                        ::kdl_config::KdlConfigError::invalid_registry_key(
-                                            #struct_name,
-                                            #field_name,
-                                            #kdl_key,
-                                            "registry key must be a string",
-                                        )
-                                    })?.to_string();
+                                    let value = ::kdl_config::convert_value_checked::<#key_ty>(
+                                        &#key_val_ident[0],
+                                        #struct_name,
+                                        #field_name,
+                                        #kdl_key,
+                                        ::kdl_config::Placement::Registry,
+                                    )?;
                                     #key_ident = Some(value);
                                     #node_copy_ident = Some(#consume_expr);
                                 }
@@ -2348,7 +2345,7 @@ fn registry_key_extract(
                 attempts.push(attempt);
             }
             quote! {
-                let mut #key_ident: ::core::option::Option<String> = None;
+                let mut #key_ident: ::core::option::Option<#key_ty> = None;
                 let mut #node_copy_ident: ::core::option::Option<::kdl_config::KdlNode> = None;
                 #(#attempts)*
                 let #key_ident = #key_ident.ok_or_else(|| {
@@ -2729,32 +2726,28 @@ fn generate_collection_parser(
 
     let (collection_kind, key_ty_opt, val_ty) = if is_registry {
         if field.is_hashmap {
-            let (_key_ty, val_ty) = extract_hashmap_types(ty).expect("registry requires HashMap");
-            (ChildrenMapKind::HashMap, None, val_ty)
+            let (key_ty, val_ty) = extract_hashmap_types(ty).expect("registry requires HashMap");
+            (ChildrenMapKind::HashMap, Some(key_ty), val_ty)
         } else if field.is_btreemap {
-            let (_key_ty, val_ty) =
+            let (key_ty, val_ty) =
                 crate::attrs::extract_btreemap_types(ty).expect("registry requires BTreeMap");
-            (ChildrenMapKind::BTreeMap, None, val_ty)
+            (ChildrenMapKind::BTreeMap, Some(key_ty), val_ty)
         } else {
-            let (val_ty, is_option_vec) = crate::attrs::extract_registry_vec_value(ty)
-                .expect("registry vec requires Vec<(String, T)>");
+            let (key_ty, val_ty, is_option_vec) = crate::attrs::extract_registry_vec_types(ty)
+                .expect("registry vec requires String or Identifier keys");
             let kind = if is_option_vec {
                 ChildrenMapKind::OptionVec
             } else {
                 ChildrenMapKind::Vec
             };
-            (kind, None, val_ty)
+            (kind, Some(key_ty), val_ty)
         }
     } else {
         let (kind, key_ty, val_ty) = extract_children_map_types(ty)
             .expect("children_map requires HashMap, BTreeMap, or Vec<(K, V)>");
         (kind, Some(key_ty), val_ty)
     };
-    let key_ty = if is_registry {
-        None
-    } else {
-        Some(key_ty_opt.expect("children_map requires key type"))
-    };
+    let key_ty = key_ty_opt.expect("collection requires key type");
 
     let (container_name, map_node_name) = match &collection.mode {
         CollectionMode::Registry { container } => (Some(container.as_str()), None),
@@ -2855,17 +2848,15 @@ fn generate_collection_parser(
     let key_from_inject = if inject_name.is_some() {
         if is_registry {
             quote! {
-                let #key_ident = #inject_value_ident.as_string().ok_or_else(|| {
-                    ::kdl_config::KdlConfigError::invalid_registry_key(
-                        #struct_name,
-                        #field_name,
-                        #kdl_key,
-                        "registry key must be a string",
-                    )
-                })?.to_string();
+                let #key_ident = ::kdl_config::convert_value_checked::<#key_ty>(
+                    &#inject_value_ident,
+                    #struct_name,
+                    #field_name,
+                    #kdl_key,
+                    ::kdl_config::Placement::Registry,
+                )?;
             }
         } else {
-            let key_ty = key_ty.as_ref().expect("children_map requires key type");
             quote! {
                 let #key_ident = ::kdl_config::convert_value_checked::<#key_ty>(
                     &#inject_value_ident,
@@ -2888,6 +2879,7 @@ fn generate_collection_parser(
             struct_name,
             &field_name,
             kdl_key,
+            key_ty,
             &child_ident,
             &key_val_ident,
             &key_ident,
@@ -2895,7 +2887,6 @@ fn generate_collection_parser(
             consume,
         )
     } else if map_node.is_some() {
-        let key_ty = key_ty.as_ref().expect("children_map requires key type");
         children_map_key_extract(
             &selector,
             struct_name,
@@ -2911,7 +2902,6 @@ fn generate_collection_parser(
             consume,
         )
     } else {
-        let key_ty = key_ty.as_ref().expect("children_map requires key type");
         quote! {
             let #key_val_ident = ::kdl_config::KdlValue::String(#child_ident.name_str().to_string());
             let #key_ident = ::kdl_config::convert_value_checked::<#key_ty>(
@@ -3008,7 +2998,7 @@ fn generate_collection_parser(
         ChildrenMapKind::Vec => {
             let (field_init, map_insert) = if is_registry {
                 (
-                    quote! { let mut #field_ident: Vec<(String, #val_ty)> = Vec::new(); },
+                    quote! { let mut #field_ident: Vec<(#key_ty, #val_ty)> = Vec::new(); },
                     quote! {
                         match field_config.conflict {
                             ::kdl_config::ConflictPolicy::Error => {
@@ -3037,7 +3027,6 @@ fn generate_collection_parser(
             } else {
                 (
                     {
-                        let key_ty = key_ty.expect("children_map requires key type");
                         quote! { let mut #field_ident: Vec<(#key_ty, #val_ty)> = Vec::new(); }
                     },
                     quote! {
@@ -3071,7 +3060,7 @@ fn generate_collection_parser(
         ChildrenMapKind::OptionVec => {
             let (field_init, map_insert) = if is_registry {
                 (
-                    quote! { let mut #field_ident: Vec<(String, #val_ty)> = Vec::new(); },
+                    quote! { let mut #field_ident: Vec<(#key_ty, #val_ty)> = Vec::new(); },
                     quote! {
                         match field_config.conflict {
                             ::kdl_config::ConflictPolicy::Error => {
@@ -3100,7 +3089,6 @@ fn generate_collection_parser(
             } else {
                 (
                     {
-                        let key_ty = key_ty.expect("children_map requires key type");
                         quote! { let mut #field_ident: Vec<(#key_ty, #val_ty)> = Vec::new(); }
                     },
                     quote! {

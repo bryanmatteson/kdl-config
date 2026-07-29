@@ -1003,7 +1003,9 @@ fn render_registry_fields(
                         if let Some(entries) = #reference {
                             for (name, value) in entries {
                                 let mut rendered = ::kdl_config::to_kdl(value, #container);
-                                let key_rendered = ::kdl_config::render_value(&::kdl_config::Value::String(name.clone()));
+                                let key_rendered = ::kdl_config::render_value(
+                                    &::kdl_config::Value::from((*name).clone()),
+                                );
                                 rendered = ::kdl_config::insert_arg(&rendered, &key_rendered);
                                 child_nodes.push((#container.to_string(), idx, rendered));
                                 idx += 1;
@@ -1016,7 +1018,9 @@ fn render_registry_fields(
                     if #cond {
                         for (name, value) in #reference {
                             let mut rendered = ::kdl_config::to_kdl(value, #container);
-                            let key_rendered = ::kdl_config::render_value(&::kdl_config::Value::String(name.clone()));
+                            let key_rendered = ::kdl_config::render_value(
+                                &::kdl_config::Value::from((*name).clone()),
+                            );
                             rendered = ::kdl_config::insert_arg(&rendered, &key_rendered);
                             child_nodes.push((#container.to_string(), idx, rendered));
                             idx += 1;
@@ -1027,11 +1031,18 @@ fn render_registry_fields(
         } else {
             items.push(quote! {
                 if #cond {
-                    let mut entries: ::std::vec::Vec<(&String, &_)> = (#reference).iter().collect();
-                    entries.sort_by(|a, b| a.0.cmp(b.0));
-                    for (name, value) in entries {
+                    let mut entries = (#reference)
+                        .iter()
+                        .map(|(name, value)| {
+                            let rendered = ::kdl_config::render_value(
+                                &::kdl_config::Value::from((*name).clone()),
+                            );
+                            (rendered, value)
+                        })
+                        .collect::<::std::vec::Vec<_>>();
+                    entries.sort_by(|a, b| a.0.cmp(&b.0));
+                    for (key_rendered, value) in entries {
                         let mut rendered = ::kdl_config::to_kdl(value, #container);
-                        let key_rendered = ::kdl_config::render_value(&::kdl_config::Value::String(name.clone()));
                         rendered = ::kdl_config::insert_arg(&rendered, &key_rendered);
                         child_nodes.push((#container.to_string(), idx, rendered));
                         idx += 1;
@@ -1757,7 +1768,7 @@ fn render_registry_fields_node(
                         if let Some(entries) = #reference {
                             for (name, value) in entries {
                                 let mut child = value.render_node(#container);
-                                let key_value = ::kdl_config::Value::String(name.clone());
+                                let key_value = ::kdl_config::Value::from((*name).clone());
                                 let key_repr = ::kdl_config::render_value(&key_value);
                                 child.insert_arg_with_repr(0, key_value, Some(key_repr));
                                 child_nodes.push((#container.to_string(), idx, child));
@@ -1771,7 +1782,7 @@ fn render_registry_fields_node(
                     if #cond {
                         for (name, value) in #reference {
                             let mut child = value.render_node(#container);
-                            let key_value = ::kdl_config::Value::String(name.clone());
+                            let key_value = ::kdl_config::Value::from((*name).clone());
                             let key_repr = ::kdl_config::render_value(&key_value);
                             child.insert_arg_with_repr(0, key_value, Some(key_repr));
                             child_nodes.push((#container.to_string(), idx, child));
@@ -1783,12 +1794,17 @@ fn render_registry_fields_node(
         } else {
             items.push(quote! {
                 if #cond {
-                    let mut entries: ::std::vec::Vec<(&String, &_)> = (#reference).iter().collect();
-                    entries.sort_by(|a, b| a.0.cmp(b.0));
-                    for (name, value) in entries {
+                    let mut entries = (#reference)
+                        .iter()
+                        .map(|(name, value)| {
+                            let key_value = ::kdl_config::Value::from((*name).clone());
+                            let key_repr = ::kdl_config::render_value(&key_value);
+                            (key_repr, key_value, value)
+                        })
+                        .collect::<::std::vec::Vec<_>>();
+                    entries.sort_by(|a, b| a.0.cmp(&b.0));
+                    for (key_repr, key_value, value) in entries {
                         let mut child = value.render_node(#container);
-                        let key_value = ::kdl_config::Value::String(name.clone());
-                        let key_repr = ::kdl_config::render_value(&key_value);
                         child.insert_arg_with_repr(0, key_value, Some(key_repr));
                         child_nodes.push((#container.to_string(), idx, child));
                         idx += 1;

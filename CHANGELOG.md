@@ -6,19 +6,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-## [0.4.0] - 2026-07-29
+## [0.4.1] - 2026-07-29
 
 ### Added
 
-- `Identifier`, a validated string newtype that renders as a bare KDL
-  identifier in canonical and round-trip output.
 - Struct-level `#[kdl(sort = "...")]` control for canonical, declaration, or
   lexicographical field ordering.
+- Registry support for `Identifier` keys in `HashMap`, `BTreeMap`, and
+  tuple-vector collections. The derive now recognizes `Identifier` fields as
+  scalar-like without `#[kdl(scalar)]`.
 - Exact same-type cross-field validation, including explicit NaN rejection.
 - Runtime support for `i8`, `i16`, `isize`, `u8`, and `u16` fields.
 - Source filenames in file and imported-fragment diagnostics.
 - Canonical `KdlEncode` support for every `KdlRender` type.
-- CI, runnable examples, and release/contributor documentation.
 
 ### Changed
 
@@ -44,5 +44,13 @@ All notable changes to this project are documented here. The format follows
 - Derive attributes that previously ignored unknown keys or invalid literal
   shapes now produce compile-time errors.
 
-[Unreleased]: https://github.com/bryanmatteson/kdl-config/compare/v0.4.0...HEAD
+## [0.4.0] - 2026-07-29
+
+### Added
+
+- `Identifier`, a validated string newtype that renders as a bare KDL
+  identifier in canonical and round-trip output.
+
+[Unreleased]: https://github.com/bryanmatteson/kdl-config/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/bryanmatteson/kdl-config/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/bryanmatteson/kdl-config/compare/v0.3.0...v0.4.0

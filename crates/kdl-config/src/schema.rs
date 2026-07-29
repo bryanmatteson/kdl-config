@@ -1663,7 +1663,7 @@ impl<T: KdlSchema> KdlSchema for Vec<T> {
     }
 }
 
-impl<T: KdlSchema> KdlSchema for std::collections::HashMap<String, T> {
+impl<K, T: KdlSchema> KdlSchema for std::collections::HashMap<K, T> {
     fn schema_ref() -> SchemaRef {
         T::schema_ref()
     }
@@ -1673,7 +1673,7 @@ impl<T: KdlSchema> KdlSchema for std::collections::HashMap<String, T> {
     }
 }
 
-impl<T: KdlSchema> KdlSchema for std::collections::BTreeMap<String, T> {
+impl<K, T: KdlSchema> KdlSchema for std::collections::BTreeMap<K, T> {
     fn schema_ref() -> SchemaRef {
         T::schema_ref()
     }
@@ -1683,7 +1683,7 @@ impl<T: KdlSchema> KdlSchema for std::collections::BTreeMap<String, T> {
     }
 }
 
-impl<T: KdlSchema> KdlSchema for (String, T) {
+impl<K, T: KdlSchema> KdlSchema for (K, T) {
     fn schema_ref() -> SchemaRef {
         T::schema_ref()
     }

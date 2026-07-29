@@ -1,6 +1,6 @@
 ---
 name: kdl-config
-description: Author, review, and explain KDL configuration and Rust derive mappings for the kdl-config crate. Use when translating Rust structs and enums into KDL, generating example KDL from types, choosing field placement, explaining derive attributes, designing canonical KDL surfaces, validating bool/conflict/render behavior, using registries or children_map, working with selectors, fragments, merge or partial overlays, schema generation, or applying from/try_from conversions for domain newtypes and validated wrappers.
+description: Author, review, and explain KDL configuration and Rust derive mappings for the kdl-config crate. Use when translating Rust structs and enums into KDL, generating example KDL from types, choosing field placement, explaining derive attributes, designing canonical KDL surfaces, validating bool/conflict/render behavior, using Identifier or other built-in newtypes, controlling field sort order, using registries or children_map, working with selectors, fragments, merge or partial overlays, schema generation, or applying from/try_from conversions for domain newtypes and validated wrappers.
 ---
 
 # KDL Config Design
@@ -19,6 +19,7 @@ Use it to:
 - produce correct and idiomatic KDL from Rust derives,
 - explain why a field belongs in attributes, positional args, value children, or child nodes,
 - reason about booleans, conflicts, defaults, registries, selectors, fragments, rendering, and validation,
+- choose built-in newtypes (`Identifier`, `Duration`, `Weight`, `PositiveCount`) and field ordering (`sort`),
 - use `from` / `try_from` correctly for domain types,
 - keep authored KDL canonical, stable, and readable.
 
@@ -37,6 +38,7 @@ Keep this skill aligned with those files when the crate evolves.
 - Read **SPEC.md** when the task is about exact attribute behavior, legal combinations, defaults, precedence, rendering, validation, fragments, merge, or schema behavior.
 - Read **GUIDE.md** when the task is about how to author KDL from Rust types, how fields map to KDL, or how to explain crate behavior to a user or agent.
 - Read **STYLE.md** when the task is about designing a public KDL surface that should feel deliberate and human-authored.
+- Read **VALIDATION.md** when adding or reviewing field, cross-field, or struct validators.
 
 ## Mental Model
 
@@ -45,7 +47,7 @@ Think in two layers:
 1. **Mechanical mapping**
    - A Rust type defines what KDL is accepted and how it renders.
    - Each field maps to a placement: positional arg, keyed attribute, value child node, child node, repeated child nodes, registry, or children map.
-   - Conflicts, defaults, bool mode, render placement, and validation refine that mapping.
+   - Conflicts, defaults, bool mode, render placement, validation, and `sort` refine that mapping.
 
 2. **Language design**
    - A public KDL surface should still feel like a coherent language.
@@ -74,6 +76,7 @@ Think in two layers:
    - `default_conflict`
    - `skip_serialize_none`
    - `skip_serialize_empty_collections`
+   - `sort`
    - `deny_unknown`
    - `fragments`
    - `validate`
@@ -86,6 +89,7 @@ Think in two layers:
    - bool / flag style / conflict overrides
    - render override
    - conversion (`from`, `try_from`, `scalar`)
+   - built-in newtypes (`Identifier`, `Weight`, …)
    - validation
    - schema overrides
 
@@ -99,12 +103,14 @@ Think in two layers:
    - flags where natural
    - grouped child/value nodes after
    - repeated structured entries in a stable order
+   - honor `sort` for canonical dumps
 
 7. Cross-check correctness.
    - required fields present
    - selector and key extraction make sense
    - no illegal attribute combinations
    - no duplicate/conflicting candidates unless conflict policy allows it
+   - cross-field validators use matching types
    - render shape is canonical and readable
 
 ## Core Mapping Rules
@@ -423,6 +429,18 @@ Use to keep rendered KDL clean by omitting `None` values.
 
 Use to keep rendered KDL clean by omitting empty collections.
 
+### `sort = "..."`
+
+Controls canonical render field order only.
+
+Use:
+- `"declaration"` when Rust field order is the intended authored order
+- `"canonical"` when sorted attrs / grouped children are the existing contract
+- `"lexicographical"` only when a fully name-sorted dump is deliberate
+
+Round-trip updates preserve authored source order regardless of `sort`.
+`KdlEncode` follows the same ordering as `KdlRender`.
+
 ### `deny_unknown`
 
 Use on strict, user-authored config surfaces where typos should be caught early.
@@ -627,6 +645,9 @@ KDL only gives you scalar wire values: strings, integers, floats, bools, null. Y
 - `Url` or `PathLike` wrappers
 - semantic newtypes that should not be plain `String` in your domain
 
+Before writing a custom conversion, check whether a built-in already fits:
+`Identifier`, `Duration`, `Weight`, or `PositiveCount`.
+
 `from` and `try_from` let a field parse as an intermediate KDL-native type and then convert into the actual domain type.
 
 ### `from = "Type"`
@@ -739,7 +760,7 @@ Use `try_from` when:
 
 ### Newtypes and wrappers
 
-These attributes are especially good for newtypes.
+These attributes are especially good for custom newtypes.
 
 Good candidates:
 - `UserId(String)`
@@ -747,7 +768,12 @@ Good candidates:
 - `Tag(Arc<str>)`
 - `Port(u16)`
 - `PositiveInt(i64)`
-- `Weight(f64)`
+- `Slug(String)`
+
+Prefer built-in newtypes when they already fit the domain:
+- `Identifier` for bare KDL identifiers
+- `Weight` for finite `0.0..=1.0`
+- `Duration`, `PositiveCount`
 
 If the type should behave like a scalar *everywhere*, consider implementing `FromKdlValue` or using `KdlValue` directly instead of repeating `from` / `try_from` on many fields.
 
@@ -774,10 +800,46 @@ Implement `FromKdlValue` or derive/use `KdlValue` when:
 - the type is *inherently* a scalar KDL type everywhere,
 - you want broad reuse without repeated annotations.
 
+## Built-in Newtypes
+
+| Type | Advice |
+|---|---|
+| `Identifier` | Use for modes, backends, registry keys, and short vocabulary tokens that must render bare. The derive recognizes it as scalar-like. |
+| `Duration` | Prefer over raw integers when humans author timeouts. |
+| `Weight` | Enforces finite unit-interval; serde deserialize preserves the invariant. |
+| `PositiveCount` | Non-zero counts. |
+| `Scalar<T>` | Scalar map/registry value nodes. |
+
+```rust
+use kdl_config::{Identifier, KdlNode};
+
+#[derive(KdlNode)]
+#[kdl(node = "config", sort = "declaration")]
+struct Config {
+    #[kdl(attr, scalar)]
+    mode: Identifier,
+}
+```
+
+```kdl
+config mode=fast-mode
+```
+
+Native integer fields may be `i8` / `i16` / `isize` / `u8` / `u16` as well as the wider widths. Do not use `u128`.
+
 ## Validation
 
 Use validation to keep config errors close to the field that owns the rule.
-See [VALIDATION.md](references/VALIDATION.md) for more details.
+See [VALIDATION.md](references/VALIDATION.md) for the full rule set.
+
+Advice:
+- Prefer declarative field rules for ranges, lengths, and collection sizes.
+- Use cross-field `lt` / `lte` / … only on **matching** Rust types; mixed widths are compile errors.
+- Same-type comparisons keep integer precision and reject NaN explicitly.
+- Skip happens automatically for `Option` when `None`, including `Option<Vec<_>>` count rules.
+- Wrong rule families for a type fail at compile time; do not rely on silent no-ops.
+- Without `regex`, `pattern` fails loudly instead of accepting unchecked values.
+- Use struct-level `validate(func = …)` for multi-field logic that comparisons cannot express.
 
 ## Enums
 
@@ -845,12 +907,13 @@ This is especially useful for:
 
 When layered loading is in play, node prefixes matter:
 
+- unmarked same-name nodes recursively overlay earlier layers
 - `+` append
 - `-` remove
 - `!` replace
 - `~` flatten / merge into target
 
-Only discuss or emit these when the config system is actually using merge-aware layering.
+Only discuss or emit explicit modifiers when the config system is actually using merge-aware layering and overlay alone is not enough.
 
 ## Schema Guidance
 
@@ -891,6 +954,10 @@ The following rules define the expected canonical authoring and explanation styl
     several equal-status authored forms.
 14. Present the canonical authored form first. Mention alternate accepted forms
     only for compatibility, migration, or debugging.
+15. Prefer `Identifier` for bare vocabulary tokens and registry keys.
+16. Prefer `sort = "declaration"` when canonical dumps should follow the type's
+    authored field order.
+17. Keep cross-field numeric comparisons on matching native widths.
 
 ## Patterns to Avoid
 
@@ -912,6 +979,9 @@ guidance:
    shape is available.
 10. Relying on exhaustive placement without defining and documenting one
     canonical rendered form.
+11. Hand-rolling identifier wrappers instead of `kdl_config::Identifier`.
+12. Expecting `sort` to rewrite round-trip source order.
+13. Mixing widths in cross-field numeric comparisons (`i64` vs `u16`).
 
 ## Response Style
 
@@ -921,6 +991,7 @@ When using this skill:
 - Show the canonical authored form first.
 - Mention alternative accepted forms only when compatibility or debugging requires it.
 - For `from` / `try_from`, explain the domain boundary and why the conversion exists.
+- Prefer built-in newtypes and `sort` guidance when they fit the surface.
 - When reviewing, separate:
   1. mechanical correctness,
   2. canonical shape choice,

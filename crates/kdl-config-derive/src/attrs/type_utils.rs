@@ -76,6 +76,23 @@ pub fn is_string_type(ty: &Type) -> bool {
     }
 }
 
+/// Check if a type is the built-in `Identifier` scalar.
+pub fn is_identifier_type(ty: &Type) -> bool {
+    match ty {
+        Type::Path(TypePath { path, .. }) => path
+            .segments
+            .last()
+            .map(|s| s.ident == "Identifier")
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// Check if a type can be used as a registry key.
+pub fn is_registry_key_type(ty: &Type) -> bool {
+    is_string_type(ty) || is_identifier_type(ty)
+}
+
 /// Check if a type is a numeric primitive.
 pub fn is_numeric_type(ty: &Type) -> bool {
     match ty {
@@ -138,9 +155,9 @@ pub fn is_modifier_type(ty: &Type) -> bool {
     }
 }
 
-/// Check if a type is a scalar value type (bool, string, or numeric).
+/// Check if a type is a scalar value type.
 pub fn is_value_type(ty: &Type) -> bool {
-    if is_bool_type(ty) || is_string_type(ty) || is_numeric_type(ty) {
+    if is_bool_type(ty) || is_string_type(ty) || is_numeric_type(ty) || is_identifier_type(ty) {
         return true;
     }
 
@@ -259,25 +276,32 @@ pub fn extract_children_map_types(ty: &Type) -> Option<(ChildrenMapKind, &Type, 
     None
 }
 
-/// Extract value type from registry Vec types.
+/// Extract key and value types from registry Vec types.
 ///
 /// Supports:
-/// - `Vec<(String, V)>` -> `(V, false)`
-/// - `Option<Vec<(String, V)>>` -> `(V, true)`
-pub fn extract_registry_vec_value(ty: &Type) -> Option<(&Type, bool)> {
+/// - `Vec<(K, V)>` -> `(K, V, false)`
+/// - `Option<Vec<(K, V)>>` -> `(K, V, true)`
+///
+/// `K` may be `String` or `Identifier`.
+pub fn extract_registry_vec_types(ty: &Type) -> Option<(&Type, &Type, bool)> {
     if let Some((key_ty, val_ty)) = extract_vec_tuple_types(ty)
-        && is_string_type(key_ty)
+        && is_registry_key_type(key_ty)
     {
-        return Some((val_ty, false));
+        return Some((key_ty, val_ty, false));
     }
 
     if is_option_type(ty)
         && let Some(inner) = extract_inner_type(ty)
         && let Some((key_ty, val_ty)) = extract_vec_tuple_types(inner)
-        && is_string_type(key_ty)
+        && is_registry_key_type(key_ty)
     {
-        return Some((val_ty, true));
+        return Some((key_ty, val_ty, true));
     }
 
     None
+}
+
+/// Extract the value type from a registry Vec.
+pub fn extract_registry_vec_value(ty: &Type) -> Option<(&Type, bool)> {
+    extract_registry_vec_types(ty).map(|(_, value_ty, is_option)| (value_ty, is_option))
 }

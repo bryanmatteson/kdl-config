@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use kdl_config::{
     FromKdlValue, Identifier, KdlNode, KdlValue, Scalar, parse_str, parse_str_roundtrip, to_kdl,
 };
@@ -5,10 +7,31 @@ use kdl_config::{
 #[derive(Debug, Clone, PartialEq, KdlNode)]
 #[kdl(node = "config")]
 struct IdentifierConfig {
-    #[kdl(attr, scalar)]
+    #[kdl(attr)]
     mode: Identifier,
-    #[kdl(value, scalar)]
+    #[kdl(value)]
     backend: Identifier,
+}
+
+#[derive(Debug, Clone, PartialEq, KdlNode)]
+#[kdl(node = "node")]
+struct IdentifierRegistryEntry {
+    #[kdl(attr)]
+    description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, KdlNode)]
+#[kdl(node = "config")]
+struct IdentifierRegistryConfig {
+    #[kdl(registry, container = "node")]
+    nodes: BTreeMap<Identifier, IdentifierRegistryEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, KdlNode)]
+#[kdl(node = "config")]
+struct IdentifierRegistryVecConfig {
+    #[kdl(registry, container = "node")]
+    nodes: Vec<(Identifier, IdentifierRegistryEntry)>,
 }
 
 #[test]
@@ -66,4 +89,75 @@ fn identifier_roundtrip_updates_remove_quotes() {
 
     let reparsed = parse_str::<IdentifierConfig>(&rendered).unwrap();
     assert_eq!(reparsed, *parsed.value());
+}
+
+#[test]
+fn identifier_registry_keys_render_bare() {
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
+        Identifier::new("n_23a6d70e").unwrap(),
+        IdentifierRegistryEntry {
+            description: "kept".to_string(),
+        },
+    );
+    let config = IdentifierRegistryConfig { nodes };
+
+    assert_eq!(
+        to_kdl(&config, "config"),
+        "config {\n    node n_23a6d70e description=\"kept\"\n}"
+    );
+
+    let parsed = parse_str::<IdentifierRegistryConfig>(
+        "config { node \"n_23a6d70e\" description=\"kept\" }",
+    )
+    .unwrap();
+    assert_eq!(parsed, config);
+    assert_eq!(
+        to_kdl(&parsed, "config"),
+        "config {\n    node n_23a6d70e description=\"kept\"\n}"
+    );
+}
+
+#[test]
+fn identifier_registry_roundtrip_updates_remove_key_quotes() {
+    let source = "config {\n    node \"n_23a6d70e\" description=\"old\"\n}\n";
+    let mut parsed = parse_str_roundtrip::<IdentifierRegistryConfig>(source).unwrap();
+    parsed
+        .value_mut()
+        .nodes
+        .get_mut(&Identifier::new("n_23a6d70e").unwrap())
+        .unwrap()
+        .description = "kept".to_string();
+
+    let rendered = parsed.to_kdl().unwrap();
+    assert!(
+        rendered.contains("node n_23a6d70e description=kept"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("\"n_23a6d70e\""));
+}
+
+#[test]
+fn identifier_registry_vec_keys_render_bare_in_declaration_order() {
+    let config = IdentifierRegistryVecConfig {
+        nodes: vec![
+            (
+                Identifier::new("r_web").unwrap(),
+                IdentifierRegistryEntry {
+                    description: "first".to_string(),
+                },
+            ),
+            (
+                Identifier::new("d_ami").unwrap(),
+                IdentifierRegistryEntry {
+                    description: "second".to_string(),
+                },
+            ),
+        ],
+    };
+
+    assert_eq!(
+        to_kdl(&config, "config"),
+        "config {\n    node r_web description=\"first\"\n    node d_ami description=\"second\"\n}"
+    );
 }

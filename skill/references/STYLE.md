@@ -196,11 +196,21 @@ Make canonical rendering:
 - prefer chosen canonical forms,
 - look authored instead of dumped.
 
+When the Rust declaration order is the language order, set
+`#[kdl(sort = "declaration")]` so dumps match the authored surface. Keep the
+default `"canonical"` only when sorted attrs/children are already part of the
+contract. Round-trip updates preserve source order regardless of `sort`.
+
 ### 13. Use names for declarations and values for taxonomy
 
 Use declarations for reusable behavior and reusable config objects.
 
 Use canonical values for stable shared vocabulary when that is clearer than expanding into many small fields.
+
+Prefer `kdl_config::Identifier` for short taxonomy tokens and registry keys
+that should always render bare (`mode=hybrid`, not `mode="hybrid"`). The derive
+recognizes it as scalar-like. Use plain `String` when quoting is intentional or
+values may need quotes.
 
 ### 14. Keep the file layered
 

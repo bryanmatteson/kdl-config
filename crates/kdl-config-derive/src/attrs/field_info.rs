@@ -511,17 +511,17 @@ impl FieldInfo {
         }
 
         // Registry validation
-        let registry_map_key_is_string = extract_hashmap_types(ty)
-            .map(|(key_ty, _)| is_string_type(key_ty))
-            .or_else(|| extract_btreemap_types(ty).map(|(key_ty, _)| is_string_type(key_ty)))
+        let registry_map_key_is_supported = extract_hashmap_types(ty)
+            .map(|(key_ty, _)| is_registry_key_type(key_ty))
+            .or_else(|| extract_btreemap_types(ty).map(|(key_ty, _)| is_registry_key_type(key_ty)))
             .unwrap_or(false);
         if attrs.placement.registry
-            && !((is_hashmap || is_btreemap) && registry_map_key_is_string)
+            && !((is_hashmap || is_btreemap) && registry_map_key_is_supported)
             && !is_registry_vec
         {
             return Err(syn::Error::new(
                 err_span,
-                "registry placement requires HashMap<String, V>, BTreeMap<String, V>, or Vec<(String, V)> field type",
+                "registry placement requires a HashMap, BTreeMap, or Vec of entries keyed by String or Identifier",
             ));
         }
 

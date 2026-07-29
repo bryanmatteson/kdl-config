@@ -1,4 +1,4 @@
-error: registry placement requires HashMap<String, V>, BTreeMap<String, V>, or Vec<(String, V)> field type
+error: registry placement requires a HashMap, BTreeMap, or Vec of entries keyed by String or Identifier
  --> tests/ui/registry_non_string_key.rs:7:6
   |
 7 |     #[kdl(registry)]
