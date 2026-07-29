@@ -49,6 +49,15 @@ pub fn generate_parse_impl(
     } else {
         quote! {}
     };
+    let accepts_node_name = if let Some(ref node_name) = expected_node_name {
+        quote! {
+            fn accepts_node_name(name: &str) -> bool {
+                name == #node_name
+            }
+        }
+    } else {
+        quote! {}
+    };
 
     let struct_overrides = generate_struct_overrides(struct_attrs);
 
@@ -187,6 +196,8 @@ pub fn generate_parse_impl(
         #[automatically_derived]
         impl ::kdl_config::KdlDecode for #struct_name {
             const EXPAND_FRAGMENTS: bool = #expand_fragments;
+
+            #accepts_node_name
 
             #[allow(clippy::result_large_err)]
             fn decode(node: &::kdl_config::KdlNode, ctx: &::kdl_config::DecodeContext) -> ::core::result::Result<Self, ::kdl_config::KdlConfigError> {
@@ -1796,7 +1807,20 @@ fn generate_node_parser(
                 let child_ctx = ctx.with_child_at(node, child_index);
                 #tagged_child_prep
                 #inject_prep
-                let v = <#value_ty as ::kdl_config::KdlDecode>::decode(#decode_target, &child_ctx)?;
+                let parsed = <#value_ty as ::kdl_config::KdlDecode>::decode(#decode_target, &child_ctx)
+                    .map_err(|err| err.with_context(
+                        child_ctx.source,
+                        child_ctx.path.as_ref(),
+                        Some(#child_ident.span().offset()),
+                    ));
+                let v = match parsed {
+                    Ok(v) => v,
+                    Err(err) => match err.kind {
+                        ::kdl_config::ErrorKind::NodeNameMismatch { .. }
+                        | ::kdl_config::ErrorKind::NoMatchingChoice { .. } => continue,
+                        _ => return Err(err),
+                    },
+                };
                 claims.claim_child(child_index);
                 ::kdl_config::helpers::resolve_scalar(
                     field_config.conflict,
@@ -2142,8 +2166,21 @@ fn generate_node_vec_parser(
                 }
                 let child_ctx = ctx.with_child_at(node, child_index);
                 #inject_prep
-                let v = <#elem_ty as ::kdl_config::KdlDecode>::decode(#decode_target, &child_ctx)
-                    .map_err(|err| err.with_context(child_ctx.source, child_ctx.path.as_ref(), Some(#child_ident.span().offset())))?;
+                let parsed = <#elem_ty as ::kdl_config::KdlDecode>::decode(#decode_target, &child_ctx)
+                    .map_err(|err| err.with_context(
+                        child_ctx.source,
+                        child_ctx.path.as_ref(),
+                        Some(#child_ident.span().offset()),
+                    ));
+                let v = match parsed {
+                    Ok(v) => v,
+                    Err(err) if #children_any => match err.kind {
+                        ::kdl_config::ErrorKind::NodeNameMismatch { .. }
+                        | ::kdl_config::ErrorKind::NoMatchingChoice { .. } => continue,
+                        _ => return Err(err),
+                    },
+                    Err(err) => return Err(err),
+                };
                 claims.claim_child(child_index);
                 #values_ident.push(v);
             }
@@ -2734,7 +2771,7 @@ fn generate_collection_parser(
             (ChildrenMapKind::BTreeMap, Some(key_ty), val_ty)
         } else {
             let (key_ty, val_ty, is_option_vec) = crate::attrs::extract_registry_vec_types(ty)
-                .expect("registry vec requires String or Identifier keys");
+                .expect("registry vec requires String, Identifier, or LenientIdentifier keys");
             let kind = if is_option_vec {
                 ChildrenMapKind::OptionVec
             } else {

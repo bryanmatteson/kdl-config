@@ -76,13 +76,17 @@ All inside `#[kdl(...)]` on the struct.
 |---|---|---|
 | `child` | `node { child_name … }` | Single child node |
 | `children` | `node { name …\n name … }` | `Vec<T>` of same-name children. Use `name = "…"` for the child node name. |
-| `children_any` / `choice` | `node { any_name … }` | Children of any name (choice enum) |
-| `registry` | `node { container key … }` | `HashMap<K, T>`, `BTreeMap<K, T>`, or `Vec<(K, T)>`, where `K` is `String` or `Identifier`. **Requires** `container = "node_name"`. Default key: first positional arg. `String` renders quoted; `Identifier` renders bare. |
+| `children_any` / `choice` | `node { any_name … }` | Matching children for a choice enum. Nonmatching children remain available to other fields. |
+| `registry` | `node { container key … }` | `HashMap<K, T>`, `BTreeMap<K, T>`, or `Vec<(K, T)>`, where `K` is `String`, `Identifier`, or `LenientIdentifier`. **Requires** `container = "node_name"`. Default key: first positional arg. |
 | `children_map` | (see §3.5) | Mapped children collection |
 | `flatten` | (fields inline on parent) | Inlines nested struct's fields into parent node |
 | `modifier` | `+node` / `-node` / `!node` / `~node` | Captures merge modifier prefix. Type: `Modifier` or `Option<Modifier>`. At most one per struct. |
 
 **No explicit placement → `default_placement` applies.** With `exhaustive` (default): tries attr → positional → value → child, accepts first match.
+
+Derived node and choice types expose their accepted names to
+`children_any`. Manual `KdlDecode` implementations may override
+`KdlDecode::accepts_node_name`; the default accepts any name.
 
 ### 3.2 Naming
 
@@ -103,7 +107,9 @@ Name resolution: `rename_all` applies to the Rust field name first, then `name`/
 | `default` | `= lit` | Literal: int, negative int, float, bool, string |
 | `default_fn` | `= "path"` | Call `fn() -> T` |
 
-Only one of the three. Missing bools default to `false`; missing `Option<T>` to `None`; missing `Vec<T>` to `[]`.
+Only one of the three. Missing bools default to `false`; missing `Option<T>` to
+`None`; missing `Vec<T>` to `[]`. `required` restores a missing-value error for
+these implicit defaults.
 
 ### 3.4 Mode Overrides (per-field)
 
@@ -349,6 +355,7 @@ Wrong rule families for a field type are compile-time errors (for example numeri
 | `Weight` | float | finite `[0.0, 1.0]`; serde `Deserialize` enforces the same |
 | `PositiveCount` | integer | `> 0` (NonZeroU32) |
 | `Identifier` | bare string identifier | Must be legal KDL bare syntax; always renders unquoted. The derive treats it as scalar-like, including as a registry key. |
+| `LenientIdentifier` | bare identifier or quoted string | Preserves arbitrary text and uses bare syntax when legal. The derive treats it as scalar-like, including as a registry key. |
 | `Scalar<T>` | positional value | Generic scalar wrapper for map values |
 
 Every `KdlRender` type also implements `KdlEncode` via a blanket impl.
@@ -459,11 +466,16 @@ Modifiers prefix the node name: `+node`, `-node`, `!node`.
 | `bool` | boolean |
 | `PathBuf` | string |
 | `Identifier` | bare identifier |
+| `LenientIdentifier` | bare identifier when legal, otherwise string |
 | `Vec<T>` | repeated values/nodes |
 | `Option<T>` | present or absent |
 | `HashMap<K, V>` | registry/children_map nodes |
 
 `u128` fields are rejected: KDL integers are signed `i128` and cannot represent the full `u128` range.
+
+For `KdlChoice`, the variant owns the node name. A newtype variant payload may
+declare its own `#[kdl(node = "...")]` for direct use; that constraint is
+ignored while the payload is decoded through the choice.
 
 ---
 

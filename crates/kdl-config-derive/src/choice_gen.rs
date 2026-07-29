@@ -85,7 +85,8 @@ pub fn generate_kdl_choice_impl(
                 VariantKind::Newtype(ty) => {
                     quote! {
                         #kdl_name => {
-                            let inner = <#ty as ::kdl_config::KdlDecode>::decode(node, ctx)?;
+                            let payload_ctx = ctx.with_any_name();
+                            let inner = <#ty as ::kdl_config::KdlDecode>::decode(node, &payload_ctx)?;
                             return Ok(Self::#ident(inner));
                         }
                     }
@@ -243,6 +244,13 @@ pub fn generate_kdl_choice_impl(
         #[automatically_derived]
         impl ::kdl_config::KdlDecode for #enum_name {
             const EXPAND_FRAGMENTS: bool = #expand_fragments;
+
+            fn accepts_node_name(name: &str) -> bool {
+                match name {
+                    #(#valid_variant_names => true,)*
+                    _ => false,
+                }
+            }
 
             #[allow(clippy::result_large_err)]
             fn decode(

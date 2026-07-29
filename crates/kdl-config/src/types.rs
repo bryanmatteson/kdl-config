@@ -46,6 +46,8 @@ pub enum Value {
     String(String),
     /// A validated string that must render using KDL's bare identifier syntax.
     Identifier(crate::newtypes::Identifier),
+    /// A string that prefers bare identifier syntax and uses quotes when needed.
+    LenientIdentifier(crate::newtypes::LenientIdentifier),
     Path(PathBuf),
     Array(Vec<Value>),
 }
@@ -189,6 +191,7 @@ impl Value {
         match self {
             Value::String(s) => Some(s),
             Value::Identifier(s) => Some(s.as_str()),
+            Value::LenientIdentifier(s) => Some(s.as_str()),
             _ => None,
         }
     }
@@ -215,6 +218,7 @@ impl Value {
             Value::Float(_) => "float",
             Value::String(_) => "string",
             Value::Identifier(_) => "identifier",
+            Value::LenientIdentifier(_) => "lenient identifier",
             Value::Path(_) => "path",
             Value::Array(_) => "array",
         }

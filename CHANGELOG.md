@@ -6,6 +6,27 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-07-29
+
+### Added
+
+- `LenientIdentifier`, an unrestricted string newtype that renders as a bare
+  KDL identifier when legal and as a quoted string otherwise.
+
+### Changed
+
+- Choice payload structs decode under the variant's node name, even when the
+  payload has its own standalone `node = "..."` constraint.
+- Node headers render keyed attributes before presence flags, matching the
+  documented positionals → attributes → flags order.
+
+### Fixed
+
+- `children_any` now claims and updates only nodes accepted by its choice type,
+  so it can coexist with named child and collection fields.
+- Missing `Vec<T>` fields now default to empty unless marked `required`, as
+  documented.
+
 ## [0.4.1] - 2026-07-29
 
 ### Added
@@ -51,6 +72,7 @@ All notable changes to this project are documented here. The format follows
 - `Identifier`, a validated string newtype that renders as a bare KDL
   identifier in canonical and round-trip output.
 
-[Unreleased]: https://github.com/bryanmatteson/kdl-config/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/bryanmatteson/kdl-config/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/bryanmatteson/kdl-config/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/bryanmatteson/kdl-config/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/bryanmatteson/kdl-config/compare/v0.3.0...v0.4.0

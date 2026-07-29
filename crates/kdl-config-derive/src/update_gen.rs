@@ -685,6 +685,20 @@ fn generate_update_child(
     struct_name: &str,
 ) -> TokenStream {
     let kdl_key = &field.kdl_key;
+    let child_matches = if field.placement.children_any {
+        let value_ty = if field.is_optional {
+            field
+                .inner_type()
+                .expect("Option<T> child field has an inner type")
+        } else {
+            &field.ty
+        };
+        quote! {
+            <#value_ty as ::kdl_config::KdlDecode>::accepts_node_name(child.base_name())
+        }
+    } else {
+        quote! { child.base_name() == #kdl_key }
+    };
     let tagged_child = field.tag_attr.is_some() || !field.hoist_attrs.is_empty();
 
     if tagged_child {
@@ -746,7 +760,7 @@ fn generate_update_child(
 
                     if child_is_empty {
                         if let Some(children) = node.children_mut() {
-                            children.nodes_mut().retain(|child| child.base_name() != #kdl_key);
+                            children.nodes_mut().retain(|child| !(#child_matches));
                         }
                     } else {
                         let rendered = ::kdl_config::render_node(&rendered_child);
@@ -758,7 +772,7 @@ fn generate_update_child(
                         let mut target_child: ::core::option::Option<&mut ::kdl_config::KdlNode> = None;
                         if let Some(children) = node.children_mut() {
                             for child in children.nodes_mut().iter_mut() {
-                                if child.base_name() == #kdl_key {
+                                if #child_matches {
                                     target_child = Some(child);
                                     break;
                                 }
@@ -774,7 +788,7 @@ fn generate_update_child(
                     #remove_tag_attr
                     #(#remove_hoist_attrs)*
                     if let Some(children) = node.children_mut() {
-                        children.nodes_mut().retain(|child| child.base_name() != #kdl_key);
+                        children.nodes_mut().retain(|child| !(#child_matches));
                     }
                 }
             };
@@ -791,7 +805,7 @@ fn generate_update_child(
 
             if child_is_empty {
                 if let Some(children) = node.children_mut() {
-                    children.nodes_mut().retain(|child| child.base_name() != #kdl_key);
+                    children.nodes_mut().retain(|child| !(#child_matches));
                 }
             } else {
                 let rendered = ::kdl_config::render_node(&rendered_child);
@@ -803,7 +817,7 @@ fn generate_update_child(
                 let mut target_child: ::core::option::Option<&mut ::kdl_config::KdlNode> = None;
                 if let Some(children) = node.children_mut() {
                     for child in children.nodes_mut().iter_mut() {
-                        if child.base_name() == #kdl_key {
+                        if #child_matches {
                             target_child = Some(child);
                             break;
                         }
@@ -825,7 +839,7 @@ fn generate_update_child(
                 let mut target_child: ::core::option::Option<&mut ::kdl_config::KdlNode> = None;
                 if let Some(children) = node.children_mut() {
                     for child in children.nodes_mut().iter_mut() {
-                        if child.base_name() == #kdl_key {
+                        if #child_matches {
                             target_child = Some(child);
                             break;
                         }
@@ -842,7 +856,7 @@ fn generate_update_child(
                     node.ensure_children().nodes_mut().push(new_node);
                 }
             } else if let Some(children) = node.children_mut() {
-                children.nodes_mut().retain(|child| child.base_name() != #kdl_key);
+                children.nodes_mut().retain(|child| !(#child_matches));
             }
         }
     } else {
@@ -852,7 +866,7 @@ fn generate_update_child(
             let mut target_child: ::core::option::Option<&mut ::kdl_config::KdlNode> = None;
             if let Some(children) = node.children_mut() {
                 for child in children.nodes_mut().iter_mut() {
-                    if child.base_name() == #kdl_key {
+                    if #child_matches {
                         target_child = Some(child);
                         break;
                     }
@@ -880,7 +894,17 @@ fn generate_update_children(
     let kdl_key = &field.kdl_key;
     let children_any = field.placement.children_any;
     let filter_expr = if children_any {
-        quote! { true }
+        let element_ty = if field.is_option_vec {
+            field
+                .inner_type()
+                .and_then(crate::attrs::extract_inner_type)
+                .expect("Option<Vec<T>> has an element type")
+        } else {
+            field.inner_type().expect("Vec<T> has an element type")
+        };
+        quote! {
+            <#element_ty as ::kdl_config::KdlDecode>::accepts_node_name(child.base_name())
+        }
     } else {
         quote! { child.base_name() == #kdl_key }
     };
@@ -991,7 +1015,7 @@ fn generate_update_collection(
         } else {
             crate::attrs::extract_registry_vec_types(&field.ty)
                 .map(|(key_ty, _, _)| key_ty)
-                .expect("registry vec requires String or Identifier keys")
+                .expect("registry vec requires String, Identifier, or LenientIdentifier keys")
         };
         (Some(key_ty.clone()), true)
     } else {

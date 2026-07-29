@@ -193,7 +193,7 @@ impl FieldInfo {
                 if is_bool {
                     false
                 } else {
-                    !is_optional && !is_option_vec
+                    !is_optional && !is_vec && !is_option_vec
                 }
             }
         };
@@ -298,7 +298,7 @@ impl FieldInfo {
                 if is_bool || attrs.placement.registry || attrs.children_map {
                     false
                 } else {
-                    !is_optional && !is_option_vec
+                    !is_optional && !is_vec && !is_option_vec
                 }
             }
         };
@@ -521,7 +521,7 @@ impl FieldInfo {
         {
             return Err(syn::Error::new(
                 err_span,
-                "registry placement requires a HashMap, BTreeMap, or Vec of entries keyed by String or Identifier",
+                "registry placement requires a HashMap, BTreeMap, or Vec of entries keyed by String, Identifier, or LenientIdentifier",
             ));
         }
 

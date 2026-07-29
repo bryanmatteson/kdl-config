@@ -642,8 +642,9 @@ fn collect_schema_parts(fields: &[FieldInfo], struct_attrs: &StructAttrs) -> Sch
             } else {
                 field.container.clone().unwrap_or_else(|| kdl_key.clone())
             };
-            let val_ty = registry_value_type(field)
-                .expect("registry placement requires String or Identifier keys");
+            let val_ty = registry_value_type(field).expect(
+                "registry placement requires String, Identifier, or LenientIdentifier keys",
+            );
             let default_selector = SelectorAst::Arg(0);
             let selector = field
                 .collection

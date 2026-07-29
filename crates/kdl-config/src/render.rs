@@ -142,6 +142,13 @@ fn render_value_atom(value: &Value) -> String {
         Value::Float(f) => render_float(*f),
         Value::String(s) => render_string_atom(s),
         Value::Identifier(s) => s.as_str().to_string(),
+        Value::LenientIdentifier(s) => {
+            if s.is_bare() {
+                s.as_str().to_string()
+            } else {
+                render_string_atom(s.as_str())
+            }
+        }
         Value::Path(p) => escape_string(&p.to_string_lossy()),
         Value::Array(arr) => arr
             .iter()
@@ -192,6 +199,7 @@ fn value_to_kdl_atom(value: &Value) -> KdlValue {
         Value::Float(f) => KdlValue::Float(*f),
         Value::String(s) => KdlValue::String(s.clone()),
         Value::Identifier(s) => KdlValue::String(s.as_str().to_string()),
+        Value::LenientIdentifier(s) => KdlValue::String(s.as_str().to_string()),
         Value::Path(p) => KdlValue::String(p.to_string_lossy().to_string()),
         Value::Array(_) => KdlValue::String(render_value_atom(value)),
     }
@@ -213,7 +221,7 @@ pub fn value_to_kdl_values(value: &Value) -> Vec<KdlValue> {
 }
 
 /// Convert a value to a KDL entry while retaining representation-specific
-/// intent such as [`Value::Identifier`]'s bare syntax.
+/// intent such as the preferred bare syntax of identifier newtypes.
 pub fn value_to_kdl_entry(value: &Value) -> KdlEntry {
     let mut entry = KdlEntry::new(value_to_kdl(value));
     apply_value_repr(&mut entry, value);
@@ -221,12 +229,18 @@ pub fn value_to_kdl_entry(value: &Value) -> KdlEntry {
 }
 
 pub(crate) fn apply_value_repr(entry: &mut KdlEntry, value: &Value) {
-    if let Value::Identifier(identifier) = value {
+    let bare = match value {
+        Value::Identifier(identifier) => Some(identifier.as_str()),
+        Value::LenientIdentifier(identifier) if identifier.is_bare() => Some(identifier.as_str()),
+        _ => None,
+    };
+
+    if let Some(bare) = bare {
         if let Some(format) = entry.format_mut() {
-            format.value_repr = identifier.as_str().to_string();
+            format.value_repr = bare.to_string();
         } else {
             entry.set_format(kdl::KdlEntryFormat {
-                value_repr: identifier.as_str().to_string(),
+                value_repr: bare.to_string(),
                 leading: " ".to_string(),
                 ..Default::default()
             });
@@ -375,20 +389,20 @@ impl NodeRenderer {
             result.push_str(&value);
         }
 
-        let mut flags = self.flags.clone();
-        if self.field_order == FieldOrder::Lexicographical {
-            flags.sort();
-        }
-        for token in &flags {
-            result.push(' ');
-            result.push_str(token);
-        }
-
         let mut keyed_tokens = self.keyed_tokens.clone();
         if self.field_order != FieldOrder::Declaration {
             keyed_tokens.sort_by(|(a, _), (b, _)| a.cmp(b));
         }
         for (_, token) in &keyed_tokens {
+            result.push(' ');
+            result.push_str(token);
+        }
+
+        let mut flags = self.flags.clone();
+        if self.field_order == FieldOrder::Lexicographical {
+            flags.sort();
+        }
+        for token in &flags {
             result.push(' ');
             result.push_str(token);
         }

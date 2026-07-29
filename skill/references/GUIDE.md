@@ -11,7 +11,7 @@
 - **Deep merging** — layer configs with per-field merge policies (`DeepMerge`)
 - **Partial overlays** — apply sparse option-wrapped configs onto base configs (`PartialConfig<T>`)
 - **Validation** — declarative field, collection, cross-field, and struct-level constraints
-- **Built-in newtypes** — `Identifier`, `Duration`, `Weight`, `PositiveCount`, `Scalar<T>`
+- **Built-in newtypes** — `Identifier`, `LenientIdentifier`, `Duration`, `Weight`, `PositiveCount`, `Scalar<T>`
 - **Field ordering** — `sort = "canonical" | "declaration" | "lexicographical"` for canonical dumps
 - **Fragments** — reusable KDL template blocks expanded before typed parsing
 - **Layered loading** — stack multiple config files with recursive overlays and merge modifiers (`+`, `-`, `!`, `~`)
@@ -492,7 +492,17 @@ Use repeated child nodes for structured repeated entries.
 
 Collects heterogeneous child nodes into a `Vec<T>` where `T` is a choice enum.
 
-Use this when child node names drive enum dispatch.
+Use this when child node names drive enum dispatch. Only names accepted by the
+choice are collected. Other children remain available to named `child`,
+`children`, `registry`, and `value` fields on the same parent.
+
+The choice variant owns the KDL node name. A payload struct may carry
+`#[kdl(node = "...")]` for direct decoding; choice decoding uses the variant
+name and does not apply the payload's standalone name constraint.
+
+Derived node and choice types report their accepted names automatically. A
+manual `KdlDecode` implementation used with `children_any` can override
+`KdlDecode::accepts_node_name` to provide the same selective ownership.
 
 ### `flag` / `flag = "token"` / `neg_flag = "token"`
 
@@ -846,6 +856,7 @@ Use this for validated domain types such as:
 
 Prefer built-in newtypes when they already fit:
 - `kdl_config::Identifier` for bare KDL identifiers and registry keys
+- `kdl_config::LenientIdentifier` for strings that should be bare when legal and quoted otherwise
 - `Weight` for finite `0.0..=1.0`
 - `Duration`, `PositiveCount`
 
@@ -1013,6 +1024,7 @@ Use `validate` when you want to reject invalid final state.
 | Type | Use when | Advice |
 |---|---|---|
 | `Identifier` | Values and registry keys that must render as bare KDL identifiers | Recognized as scalar-like by the derive. Rejects strings that need quotes. |
+| `LenientIdentifier` | Mostly identifier-like values that may need quotes | Recognized as scalar-like by the derive. Preserves arbitrary strings and chooses bare or quoted syntax when rendering. |
 | `Duration` | Human time budgets and timeouts | Accepts `"500ms"` / `"30s"` / … or raw ms integers. |
 | `Weight` | Finite unit interval | Enforces finite `0.0..=1.0` on decode and serde deserialize. |
 | `PositiveCount` | Counts that cannot be zero | NonZeroU32 wrapper. |
@@ -1024,7 +1036,7 @@ use kdl_config::{Identifier, KdlNode};
 #[derive(KdlNode)]
 #[kdl(node = "config")]
 struct Config {
-    #[kdl(attr, scalar)]
+    #[kdl(attr)]
     mode: Identifier,
 }
 ```
@@ -1066,7 +1078,8 @@ Use these rules when designing or reviewing a KDL surface:
 12. Prefer `rename_all = "kebab-case"` for user-facing config.
 13. Use `deny_unknown` on strict user-authored config surfaces.
 14. Use `from` / `try_from` to keep KDL simple while keeping Rust domain types strong.
-15. Use `Identifier` for bare vocabulary tokens and registry keys.
+15. Use `Identifier` for values that must be bare and `LenientIdentifier` when
+    quoting is a valid fallback.
 16. Prefer `sort = "declaration"` when canonical dumps should follow the type's authored order.
 17. Keep cross-field numeric comparisons on matching native widths (`u16` with `u16`, not mixed).
 
@@ -1083,7 +1096,7 @@ Use these rules when designing or reviewing a KDL surface:
 - Using `presence-only` bools where explicit false is important
 - Forgetting that merge modifiers only make sense in layered systems
 - Avoiding domain newtypes because “KDL only has strings and ints” instead of using `from` / `try_from` or built-ins
-- Hand-rolling identifier wrappers instead of `kdl_config::Identifier`
+- Hand-rolling identifier wrappers instead of `Identifier` or `LenientIdentifier`
 - Designing KDL that looks like a serializer dump instead of something a person would author
 - Expecting `sort` to rewrite round-trip source order
 

@@ -13,13 +13,13 @@ Add the following to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-kdl-config = "0.4.1"
+kdl-config = "0.4.2"
 ```
 
 Optional features:
 
 - `regex` (default) — enables runtime `pattern` validation via the `regex` crate.
-- `serde` — enables `Serialize` and invariant-preserving `Deserialize` support on built-in newtypes (`Duration`, `Weight`, `PositiveCount`, `Identifier`, `Scalar`).
+- `serde` — enables `Serialize` and `Deserialize` support on built-in newtypes (`Duration`, `Weight`, `PositiveCount`, `Identifier`, `LenientIdentifier`, `Scalar`).
 
 ## Quick Start
 
@@ -146,7 +146,7 @@ Users only need to depend on `kdl-config`; derive macros are re-exported automat
 - **Schema Generation**: Generate KDL schema metadata for your types with `KdlSchema`.
 - **Deny Unknown**: Reject unrecognized attributes and children with `deny_unknown`.
 - **Path Re-rooting**: Decode fields from nested paths with `path = "a.b"` or `path = "/a.b"`.
-- **Built-in Newtypes**: `Duration`, `Weight`, `PositiveCount`, `Identifier`, and `Scalar<T>` for common config value patterns.
+- **Built-in Newtypes**: `Duration`, `Weight`, `PositiveCount`, `Identifier`, `LenientIdentifier`, and `Scalar<T>` for common config value patterns.
 - **Configurable Field Ordering**: `#[kdl(sort = "canonical" | "declaration" | "lexicographical")]` controls canonical KDL field order.
 - **Serde Integration**: Optional `serde` feature for serialization/deserialization of built-in newtypes.
 
@@ -650,12 +650,15 @@ struct Config {
 | `Duration` | Parses duration strings (e.g., `"500ms"`, `"30s"`, `"5m"`, `"2h"`, `"1d"`) or raw millisecond integers. |
 | `Weight` | A float in the range `0.0..=1.0`. |
 | `PositiveCount` | A non-zero `u32` (`NonZeroU32`). |
-| `Identifier` | A validated string that always renders as a bare KDL identifier, without quotation marks. |
+| `Identifier` | A validated string that always renders as a bare KDL identifier. |
+| `LenientIdentifier` | An unrestricted string that renders bare when legal and quoted when needed. |
 
-All newtypes implement `KdlDecode`, `KdlRender`, `FromKdlValue`, and `KdlSchema`. When the `serde` feature is enabled, they also support `Serialize` and invariant-preserving `Deserialize`.
+All newtypes implement `KdlDecode`, `KdlRender`, `FromKdlValue`, and
+`KdlSchema`. When the `serde` feature is enabled, they also support `Serialize`
+and `Deserialize`, preserving invariants where the type has them.
 
-The derive recognizes `Identifier` as a scalar field type. Registry collections
-may also use it as the key type to render their key argument without quotes:
+The derive recognizes `Identifier` and `LenientIdentifier` as scalar field
+types. Registry collections may also use either type for their keys:
 
 ```rust
 use kdl_config::{Identifier, KdlNode};
@@ -692,7 +695,31 @@ assert!(kdl_config::to_kdl(&config, "config")
 
 String registry keys continue to render as quoted strings. `Identifier` keys
 accept quoted or bare input, validate that the text is legal bare KDL syntax,
-and render canonically as `node identifier`.
+and render canonically as `node identifier`. `LenientIdentifier` keeps any
+string, rendering `node local` when the text is bare-legal and
+`node "./external"` when it is not:
+
+```rust
+use kdl_config::{KdlNode, LenientIdentifier};
+
+#[derive(KdlNode)]
+#[kdl(node = "input")]
+struct Input {
+    #[kdl(attr, name = "type")]
+    ty: LenientIdentifier,
+    #[kdl(value)]
+    source: LenientIdentifier,
+}
+
+let input = Input {
+    ty: LenientIdentifier::new("string"),
+    source: LenientIdentifier::new("./modules/networking"),
+};
+assert_eq!(
+    kdl_config::to_kdl(&input, "input"),
+    "input type=string {\n    source \"./modules/networking\"\n}"
+);
+```
 
 ## Field Ordering
 
@@ -719,10 +746,10 @@ Supported policies:
 | `declaration` | Preserves Rust field declaration order within each KDL structural level. |
 | `lexicographical` | Sorts properties and all child fields together by their rendered KDL names. |
 
-Positional fields and presence flags retain their header categories, and
-positionals always retain their explicit indexes. Map entries
+Node headers always render positionals first, keyed attributes second, and
+presence flags last. Positionals retain their explicit indexes. Map entries
 retain their collection-specific contract: `HashMap` is deterministically
-key-sorted, while ordered collections preserve their own iteration order.
+key-sorted, while ordered collections preserve their iteration order.
 Round-trip updates continue to preserve authored source order; `sort` controls
 canonical rendering through `KdlRender`, `KdlEncode`, `to_kdl`, and
 `to_kdl_with_config`.

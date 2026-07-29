@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
 use kdl_config::{
-    FromKdlValue, Identifier, KdlNode, KdlValue, Scalar, parse_str, parse_str_roundtrip, to_kdl,
+    FromKdlValue, Identifier, KdlNode, KdlValue, LenientIdentifier, Scalar, parse_str,
+    parse_str_roundtrip, to_kdl,
 };
 
 #[derive(Debug, Clone, PartialEq, KdlNode)]
@@ -32,6 +33,22 @@ struct IdentifierRegistryConfig {
 struct IdentifierRegistryVecConfig {
     #[kdl(registry, container = "node")]
     nodes: Vec<(Identifier, IdentifierRegistryEntry)>,
+}
+
+#[derive(Debug, Clone, PartialEq, KdlNode)]
+#[kdl(node = "input")]
+struct LenientIdentifierConfig {
+    #[kdl(attr, name = "type")]
+    ty: LenientIdentifier,
+    #[kdl(value)]
+    source: LenientIdentifier,
+}
+
+#[derive(Debug, Clone, PartialEq, KdlNode)]
+#[kdl(node = "config")]
+struct LenientIdentifierRegistryConfig {
+    #[kdl(registry, container = "node")]
+    nodes: BTreeMap<LenientIdentifier, IdentifierRegistryEntry>,
 }
 
 #[test]
@@ -72,6 +89,63 @@ fn identifier_decodes_bare_or_quoted_but_rejects_non_identifiers() {
 
     assert!(parse_str::<IdentifierConfig>(r#"config mode="two words" { backend local }"#).is_err());
     assert!(Identifier::from_value(&KdlValue::Integer(1)).is_none());
+}
+
+#[test]
+fn lenient_identifier_uses_bare_or_quoted_syntax_as_needed() {
+    let config = LenientIdentifierConfig {
+        ty: LenientIdentifier::new("string"),
+        source: LenientIdentifier::new("./modules/networking"),
+    };
+
+    let rendered = to_kdl(&config, "input");
+    assert_eq!(
+        rendered,
+        "input type=string {\n    source \"./modules/networking\"\n}"
+    );
+    assert_eq!(
+        parse_str::<LenientIdentifierConfig>(&rendered).unwrap(),
+        config
+    );
+
+    let quoted =
+        parse_str::<LenientIdentifierConfig>(r#"input type="string" { source "list(string)" }"#)
+            .unwrap();
+    assert_eq!(quoted.ty.as_str(), "string");
+    assert_eq!(quoted.source.as_str(), "list(string)");
+    assert_eq!(
+        to_kdl(&quoted, "input"),
+        "input type=string {\n    source \"list(string)\"\n}"
+    );
+}
+
+#[test]
+fn lenient_identifier_registry_keys_choose_their_wire_syntax() {
+    let nodes = BTreeMap::from([
+        (
+            LenientIdentifier::new("./external"),
+            IdentifierRegistryEntry {
+                description: "quoted".to_string(),
+            },
+        ),
+        (
+            LenientIdentifier::new("local"),
+            IdentifierRegistryEntry {
+                description: "bare".to_string(),
+            },
+        ),
+    ]);
+    let config = LenientIdentifierRegistryConfig { nodes };
+
+    let rendered = to_kdl(&config, "config");
+    assert_eq!(
+        rendered,
+        "config {\n    node \"./external\" description=\"quoted\"\n    node local description=\"bare\"\n}"
+    );
+    assert_eq!(
+        parse_str::<LenientIdentifierRegistryConfig>(&rendered).unwrap(),
+        config
+    );
 }
 
 #[test]

@@ -209,8 +209,9 @@ Use canonical values for stable shared vocabulary when that is clearer than expa
 
 Prefer `kdl_config::Identifier` for short taxonomy tokens and registry keys
 that should always render bare (`mode=hybrid`, not `mode="hybrid"`). The derive
-recognizes it as scalar-like. Use plain `String` when quoting is intentional or
-values may need quotes.
+recognizes it as scalar-like. Use `LenientIdentifier` when bare syntax is
+preferred but values such as `list(string)` or `./modules/networking` must
+remain valid. Use plain `String` when quoting is intentional.
 
 ### 14. Keep the file layered
 

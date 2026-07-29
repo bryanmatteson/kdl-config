@@ -60,6 +60,15 @@ struct LexicographicalConfig {
     alpha_node: Child,
 }
 
+#[derive(Debug, Clone, PartialEq, KdlNode)]
+#[kdl(node = "input", sort = "declaration")]
+struct InlineGroupOrder {
+    #[kdl(flag)]
+    required: bool,
+    #[kdl(attr, name = "type")]
+    ty: String,
+}
+
 fn child(count: i64) -> Child {
     Child { count }
 }
@@ -117,5 +126,19 @@ fn lexicographical_order_sorts_all_named_fields() {
     assert_eq!(
         to_kdl_with_config(&config, "config", &ParseConfig::default()),
         expected
+    );
+}
+
+#[test]
+fn flags_follow_keyed_attributes() {
+    assert_eq!(
+        to_kdl(
+            &InlineGroupOrder {
+                required: true,
+                ty: "list(string)".to_string(),
+            },
+            "input",
+        ),
+        r#"input type="list(string)" required"#
     );
 }

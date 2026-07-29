@@ -359,6 +359,166 @@ impl KdlUpdate for Identifier {
     }
 }
 
+/// A string that renders as a bare KDL identifier when possible.
+///
+/// Values that are not legal bare identifiers are preserved and rendered as
+/// quoted strings. Decoding accepts either representation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(transparent))]
+pub struct LenientIdentifier(String);
+
+impl LenientIdentifier {
+    /// Construct a value without restricting its contents.
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// Borrow the underlying text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Return whether this value can be rendered without quotation marks.
+    pub fn is_bare(&self) -> bool {
+        is_valid_bare_identifier(&self.0)
+    }
+
+    /// Consume the newtype and return its text.
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl fmt::Display for LenientIdentifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl FromStr for LenientIdentifier {
+    type Err = std::convert::Infallible;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Ok(Self::new(value))
+    }
+}
+
+impl From<String> for LenientIdentifier {
+    fn from(value: String) -> Self {
+        Self::new(value)
+    }
+}
+
+impl From<&str> for LenientIdentifier {
+    fn from(value: &str) -> Self {
+        Self::new(value)
+    }
+}
+
+impl AsRef<str> for LenientIdentifier {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::ops::Deref for LenientIdentifier {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        self.as_str()
+    }
+}
+
+impl FromKdlValue for LenientIdentifier {
+    const TYPE_NAME: &'static str = "identifier-like string";
+
+    fn from_value(value: &KdlValue) -> Option<Self> {
+        match value {
+            KdlValue::String(value) => Some(Self::new(value.clone())),
+            _ => None,
+        }
+    }
+}
+
+impl From<LenientIdentifier> for Value {
+    fn from(value: LenientIdentifier) -> Self {
+        Value::LenientIdentifier(value)
+    }
+}
+
+impl From<&LenientIdentifier> for Value {
+    fn from(value: &LenientIdentifier) -> Self {
+        Value::LenientIdentifier(value.clone())
+    }
+}
+
+impl KdlSchema for LenientIdentifier {
+    fn schema_ref() -> SchemaRef {
+        SchemaRef::Inline(KdlNodeSchema {
+            values: vec![SchemaValue {
+                ty: SchemaType::String,
+                required: true,
+                description: Some(
+                    "string rendered as a bare KDL identifier when legal".to_string(),
+                ),
+                enum_values: None,
+                validations: vec![],
+            }],
+            ..Default::default()
+        })
+    }
+
+    fn register_definitions(registry: &mut SchemaRegistry) {
+        <String as KdlSchema>::register_definitions(registry);
+    }
+}
+
+impl KdlRender for LenientIdentifier {
+    fn render<W: std::fmt::Write>(
+        &self,
+        w: &mut W,
+        name: &str,
+        _indent: usize,
+    ) -> std::fmt::Result {
+        let mut renderer = NodeRenderer::new(name, crate::Modifier::Inherit);
+        renderer.positional(0, &Value::from(self));
+        write!(w, "{}", renderer.render())
+    }
+}
+
+impl KdlDecode for LenientIdentifier {
+    fn decode(node: &KdlNode, _ctx: &DecodeContext) -> Result<Self, KdlConfigError> {
+        let value = node.arg(0).ok_or_else(|| {
+            KdlConfigError::missing_required(
+                "LenientIdentifier",
+                "value",
+                "value",
+                Placement::AttrPositional,
+            )
+        })?;
+        convert_value_checked::<Self>(
+            value,
+            "LenientIdentifier",
+            "value",
+            "value",
+            Placement::Value,
+        )
+    }
+}
+
+impl KdlUpdate for LenientIdentifier {
+    fn update(&self, node: &mut KdlNode, _ctx: &UpdateContext) -> Result<(), KdlConfigError> {
+        node.entries_mut().clear();
+        node.entries_mut()
+            .push(crate::value_to_kdl_entry(&Value::from(self)));
+        if let Some(children) = node.children_mut() {
+            children.nodes_mut().clear();
+        }
+        Ok(())
+    }
+}
+
 fn is_valid_bare_identifier(value: &str) -> bool {
     value
         .parse::<kdl::KdlIdentifier>()

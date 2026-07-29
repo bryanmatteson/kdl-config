@@ -1,6 +1,6 @@
 ---
 name: kdl-config
-description: Author, review, and explain KDL configuration and Rust derive mappings for the kdl-config crate. Use when translating Rust structs and enums into KDL, generating example KDL from types, choosing field placement, explaining derive attributes, designing canonical KDL surfaces, validating bool/conflict/render behavior, using Identifier or other built-in newtypes, controlling field sort order, using registries or children_map, working with selectors, fragments, merge or partial overlays, schema generation, or applying from/try_from conversions for domain newtypes and validated wrappers.
+description: Author, review, and explain KDL configuration and Rust derive mappings for the kdl-config crate. Use when translating Rust structs and enums into KDL, generating example KDL from types, choosing field placement, explaining derive attributes, designing canonical KDL surfaces, validating bool/conflict/render behavior, using Identifier, LenientIdentifier, or other built-in newtypes, controlling field sort order, using registries or children_map, working with selectors, fragments, merge or partial overlays, schema generation, or applying from/try_from conversions for domain newtypes and validated wrappers.
 ---
 
 # KDL Config Design
@@ -19,7 +19,7 @@ Use it to:
 - produce correct and idiomatic KDL from Rust derives,
 - explain why a field belongs in attributes, positional args, value children, or child nodes,
 - reason about booleans, conflicts, defaults, registries, selectors, fragments, rendering, and validation,
-- choose built-in newtypes (`Identifier`, `Duration`, `Weight`, `PositiveCount`) and field ordering (`sort`),
+- choose built-in newtypes (`Identifier`, `LenientIdentifier`, `Duration`, `Weight`, `PositiveCount`) and field ordering (`sort`),
 - use `from` / `try_from` correctly for domain types,
 - keep authored KDL canonical, stable, and readable.
 
@@ -89,7 +89,7 @@ Think in two layers:
    - bool / flag style / conflict overrides
    - render override
    - conversion (`from`, `try_from`, `scalar`)
-   - built-in newtypes (`Identifier`, `Weight`, …)
+   - built-in newtypes (`Identifier`, `LenientIdentifier`, `Weight`, …)
    - validation
    - schema overrides
 
@@ -517,7 +517,9 @@ Use for repeated structured entries with the same node name.
 
 #### `children_any` / `choice`
 
-Use for repeated heterogeneous entries selected by node name.
+Use for heterogeneous entries selected by node name. The field claims only
+names accepted by its choice type, leaving unrelated children available to
+other fields on the parent.
 
 #### `registry`
 
@@ -646,7 +648,7 @@ KDL only gives you scalar wire values: strings, integers, floats, bools, null. Y
 - semantic newtypes that should not be plain `String` in your domain
 
 Before writing a custom conversion, check whether a built-in already fits:
-`Identifier`, `Duration`, `Weight`, or `PositiveCount`.
+`Identifier`, `LenientIdentifier`, `Duration`, `Weight`, or `PositiveCount`.
 
 `from` and `try_from` let a field parse as an intermediate KDL-native type and then convert into the actual domain type.
 
@@ -772,6 +774,7 @@ Good candidates:
 
 Prefer built-in newtypes when they already fit the domain:
 - `Identifier` for bare KDL identifiers
+- `LenientIdentifier` for identifier-like strings that may need quotes
 - `Weight` for finite `0.0..=1.0`
 - `Duration`, `PositiveCount`
 
@@ -805,6 +808,7 @@ Implement `FromKdlValue` or derive/use `KdlValue` when:
 | Type | Advice |
 |---|---|
 | `Identifier` | Use for modes, backends, registry keys, and short vocabulary tokens that must render bare. The derive recognizes it as scalar-like. |
+| `LenientIdentifier` | Use for type expressions, paths, and other identifier-like text that should render bare when legal. |
 | `Duration` | Prefer over raw integers when humans author timeouts. |
 | `Weight` | Enforces finite unit-interval; serde deserialize preserves the invariant. |
 | `PositiveCount` | Non-zero counts. |
@@ -816,7 +820,7 @@ use kdl_config::{Identifier, KdlNode};
 #[derive(KdlNode)]
 #[kdl(node = "config", sort = "declaration")]
 struct Config {
-    #[kdl(attr, scalar)]
+    #[kdl(attr)]
     mode: Identifier,
 }
 ```
@@ -954,7 +958,8 @@ The following rules define the expected canonical authoring and explanation styl
     several equal-status authored forms.
 14. Present the canonical authored form first. Mention alternate accepted forms
     only for compatibility, migration, or debugging.
-15. Prefer `Identifier` for bare vocabulary tokens and registry keys.
+15. Prefer `Identifier` for values that must be bare and `LenientIdentifier`
+    when quoting is a valid fallback.
 16. Prefer `sort = "declaration"` when canonical dumps should follow the type's
     authored field order.
 17. Keep cross-field numeric comparisons on matching native widths.
@@ -979,7 +984,8 @@ guidance:
    shape is available.
 10. Relying on exhaustive placement without defining and documenting one
     canonical rendered form.
-11. Hand-rolling identifier wrappers instead of `kdl_config::Identifier`.
+11. Hand-rolling identifier wrappers instead of `Identifier` or
+    `LenientIdentifier`.
 12. Expecting `sort` to rewrite round-trip source order.
 13. Mixing widths in cross-field numeric comparisons (`i64` vs `u16`).
 

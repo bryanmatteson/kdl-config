@@ -76,13 +76,13 @@ pub fn is_string_type(ty: &Type) -> bool {
     }
 }
 
-/// Check if a type is the built-in `Identifier` scalar.
+/// Check if a type is one of the built-in identifier scalar newtypes.
 pub fn is_identifier_type(ty: &Type) -> bool {
     match ty {
         Type::Path(TypePath { path, .. }) => path
             .segments
             .last()
-            .map(|s| s.ident == "Identifier")
+            .map(|s| s.ident == "Identifier" || s.ident == "LenientIdentifier")
             .unwrap_or(false),
         _ => false,
     }
@@ -282,7 +282,7 @@ pub fn extract_children_map_types(ty: &Type) -> Option<(ChildrenMapKind, &Type, 
 /// - `Vec<(K, V)>` -> `(K, V, false)`
 /// - `Option<Vec<(K, V)>>` -> `(K, V, true)`
 ///
-/// `K` may be `String` or `Identifier`.
+/// `K` may be `String`, `Identifier`, or `LenientIdentifier`.
 pub fn extract_registry_vec_types(ty: &Type) -> Option<(&Type, &Type, bool)> {
     if let Some((key_ty, val_ty)) = extract_vec_tuple_types(ty)
         && is_registry_key_type(key_ty)

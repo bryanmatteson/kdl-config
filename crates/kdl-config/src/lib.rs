@@ -47,7 +47,7 @@ pub mod types;
 pub mod validation;
 pub use kdl;
 
-pub use newtypes::{Duration, Identifier, PositiveCount, Scalar, Weight};
+pub use newtypes::{Duration, Identifier, LenientIdentifier, PositiveCount, Scalar, Weight};
 pub use validation::{
     AsF64, KdlContains, KdlSubsetOf, KdlValidate, KdlValidateCount, run_count_validations,
     run_cross_field_validation, run_exists_in_validation, run_field_validations,
@@ -102,6 +102,14 @@ pub trait KdlDecode: Sized {
     /// implementations retain the default fragment-aware behavior.
     const EXPAND_FRAGMENTS: bool = true;
 
+    /// Return whether this type can decode a node with `name`.
+    ///
+    /// Derived node and choice types provide an exact answer. Manual
+    /// implementations accept any name unless they override this method.
+    fn accepts_node_name(_name: &str) -> bool {
+        true
+    }
+
     fn decode(node: &KdlNode, ctx: &DecodeContext) -> Result<Self, KdlConfigError>;
 }
 
@@ -140,6 +148,10 @@ impl<T: KdlRender + ?Sized> KdlEncode for T {
 
 impl<T: KdlDecode> KdlDecode for Box<T> {
     const EXPAND_FRAGMENTS: bool = T::EXPAND_FRAGMENTS;
+
+    fn accepts_node_name(name: &str) -> bool {
+        T::accepts_node_name(name)
+    }
 
     fn decode(node: &KdlNode, ctx: &DecodeContext) -> Result<Self, KdlConfigError> {
         T::decode(node, ctx).map(Box::new)

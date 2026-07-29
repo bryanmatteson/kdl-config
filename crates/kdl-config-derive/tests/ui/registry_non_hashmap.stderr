@@ -1,4 +1,4 @@
-error: registry placement requires a HashMap, BTreeMap, or Vec of entries keyed by String or Identifier
+error: registry placement requires a HashMap, BTreeMap, or Vec of entries keyed by String, Identifier, or LenientIdentifier
  --> tests/ui/registry_non_hashmap.rs:5:6
   |
 5 |     #[kdl(registry)]
