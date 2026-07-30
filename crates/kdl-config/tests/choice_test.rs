@@ -1,4 +1,8 @@
-use kdl_config::{parse_str, parse_str_roundtrip, to_kdl};
+use kdl_config::{
+    KdlDecode, KdlValue, parse_str, parse_str_roundtrip,
+    schema::{KdlSchema, SchemaRef},
+    to_kdl, update_entry_value,
+};
 use kdl_config_derive::{KdlChoice, KdlNode};
 
 #[derive(Debug, PartialEq, KdlNode)]
@@ -161,4 +165,150 @@ fn missing_vec_children_default_to_an_empty_collection() {
         WireSet { wires: Vec::new() }
     );
     assert!(parse_str::<RequiredWireSet>("wires").is_err());
+}
+
+#[derive(Debug, PartialEq, KdlNode)]
+struct AwsProvider {
+    #[kdl(attr)]
+    region: String,
+}
+
+#[derive(Debug, PartialEq, KdlChoice)]
+enum ProviderChoice {
+    #[kdl(name = "aws")]
+    Aws(AwsProvider),
+    #[kdl(fallback)]
+    Other(Box<kdl_config::KdlNode>),
+}
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, PartialEq, KdlChoice)]
+enum DirectFallbackChoice {
+    #[kdl(fallback)]
+    Other(kdl_config::KdlNode),
+}
+
+#[derive(Debug, PartialEq, KdlNode)]
+#[kdl(node = "providers")]
+struct ProviderDocument {
+    #[kdl(child, name = "version", alias = "format-version")]
+    version: Version,
+    #[kdl(children_any)]
+    providers: Vec<ProviderChoice>,
+}
+
+#[test]
+fn choice_fallback_preserves_an_unmatched_node() {
+    let source = "custom-provider source=local {\n    option enabled=#true\n}";
+    let parsed = parse_str::<ProviderChoice>(source).unwrap();
+    let ProviderChoice::Other(node) = &parsed else {
+        panic!("unmatched provider should use the fallback");
+    };
+    assert_eq!(node.name().value(), "custom-provider");
+    assert_eq!(
+        node.get("source").and_then(kdl_config::KdlValue::as_string),
+        Some("local")
+    );
+
+    assert_eq!(to_kdl(&parsed, "ignored"), source);
+    assert!(ProviderChoice::accepts_node_name("aws"));
+    assert!(ProviderChoice::accepts_node_name("custom-provider"));
+}
+
+#[test]
+fn choice_fallback_accepts_an_unboxed_node() {
+    let parsed = parse_str::<DirectFallbackChoice>("custom-provider").unwrap();
+    let DirectFallbackChoice::Other(node) = parsed;
+    assert_eq!(node.name().value(), "custom-provider");
+}
+
+#[test]
+fn explicit_choice_variants_take_precedence_over_the_fallback() {
+    assert_eq!(
+        parse_str::<ProviderChoice>(r#"aws region="us-east-1""#).unwrap(),
+        ProviderChoice::Aws(AwsProvider {
+            region: "us-east-1".to_string(),
+        })
+    );
+}
+
+#[test]
+fn choice_fallback_roundtrip_keeps_unchanged_source_exact() {
+    let source =
+        "custom-provider   source=#\"local\"# {\n    // retained\n    option   enabled=#true\n}\n";
+    let mut parsed = parse_str_roundtrip::<ProviderChoice>(source).unwrap();
+    let ProviderChoice::Other(node) = parsed.value_mut() else {
+        panic!("unmatched provider should use the fallback");
+    };
+    assert_eq!(node.name().value(), "custom-provider");
+
+    assert_eq!(parsed.to_kdl().unwrap(), source);
+}
+
+#[test]
+fn choice_fallback_roundtrip_applies_raw_node_changes() {
+    let source = "custom-provider   source=#\"old\"#\n";
+    let mut parsed = parse_str_roundtrip::<ProviderChoice>(source).unwrap();
+    let ProviderChoice::Other(node) = parsed.value_mut() else {
+        panic!("unmatched provider should use the fallback");
+    };
+    update_entry_value(
+        &mut node.entries_mut()[0],
+        KdlValue::String("new".to_string()),
+    );
+
+    assert_eq!(parsed.to_kdl().unwrap(), "custom-provider   source=new\n");
+}
+
+#[test]
+fn fallback_children_do_not_claim_separately_modeled_nodes_during_updates() {
+    let source =
+        "providers {\n    version 1\n    aws region=\"old\"\n    custom-provider source=local\n}\n";
+    let mut parsed = parse_str_roundtrip::<ProviderDocument>(source).unwrap();
+    let ProviderChoice::Aws(provider) = &mut parsed.value_mut().providers[0] else {
+        panic!("first provider should be the explicit aws variant");
+    };
+    provider.region = "new".to_string();
+
+    let rendered = parsed.to_kdl().unwrap();
+    assert!(rendered.contains("version 1"), "{rendered}");
+    assert!(rendered.contains("aws region=\"new\""), "{rendered}");
+    assert!(
+        rendered.contains("custom-provider source=local"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn fallback_children_do_not_claim_a_modeled_child_alias() {
+    let source = "providers {\n    format-version 1\n    custom-provider source=local\n}\n";
+    let mut parsed = parse_str_roundtrip::<ProviderDocument>(source).unwrap();
+    let ProviderChoice::Other(provider) = &mut parsed.value_mut().providers[0] else {
+        panic!("custom provider should use the fallback");
+    };
+    update_entry_value(
+        &mut provider.entries_mut()[0],
+        KdlValue::String("remote".to_string()),
+    );
+
+    let rendered = parsed.to_kdl().unwrap();
+    assert!(rendered.contains("format-version 1"), "{rendered}");
+    assert!(!rendered.contains("\n    version 1"), "{rendered}");
+    assert!(
+        rendered.contains("custom-provider source=remote"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn choice_fallback_adds_a_wildcard_schema_branch() {
+    let SchemaRef::Choice(choices) = ProviderChoice::schema_ref() else {
+        panic!("KdlChoice should produce a choice schema");
+    };
+    assert_eq!(choices.len(), 2);
+    let SchemaRef::Inline(fallback) = &choices[1] else {
+        panic!("fallback should use an inline wildcard schema");
+    };
+    assert_eq!(fallback.name, None);
+    assert_eq!(fallback.deny_unknown, None);
 }

@@ -155,6 +155,27 @@ Use for enums selected by **node name**. Each variant corresponds to a different
 
 This is especially useful for heterogeneous child lists.
 
+When the vocabulary is open, add one raw-node fallback:
+
+```rust
+#[derive(KdlChoice)]
+enum Provider {
+    #[kdl(name = "aws")]
+    Aws(AwsProvider),
+
+    #[kdl(fallback)]
+    Other(Box<kdl_config::KdlNode>),
+}
+```
+
+The fallback must be a single-field tuple variant containing `KdlNode` or
+`Box<KdlNode>`. Prefer the boxed form to keep the enum compact. Explicit
+variants are tried first. Unchanged fallback nodes retain their exact source
+representation in round-trip mode. Semantic changes use the caller's
+`KdlNode` AST and retain formatting the mutation leaves untouched. Canonical
+rendering formats the captured subtree normally. The schema represents the
+fallback as an unnamed, open node.
+
 ### `#[derive(KdlMerge)]`
 
 Generates `DeepMerge` support for layered config.
@@ -539,6 +560,10 @@ Use this when child node names drive enum dispatch. Only names accepted by the
 choice are collected. Other children remain available to named `child`,
 `children`, `registry`, and `value` fields on the same parent.
 
+If the choice has `#[kdl(fallback)]`, it accepts every remaining child name.
+Explicitly modeled sibling fields claim their names first, regardless of
+declaration order. Use one fallback `children_any` field per structural level.
+
 The choice variant owns the KDL node name. A payload struct may carry
 `#[kdl(node = "...")]` for direct decoding; choice decoding uses the variant
 name and does not apply the payload's standalone name constraint.
@@ -547,10 +572,10 @@ Derived node and choice types report their accepted names automatically. A
 manual `KdlDecode` implementation used with `children_any` can override
 `KdlDecode::accepts_node_name` to provide the same selective ownership.
 
-### `rest_attrs` / `rest_children` — Residual KDL
+### Positional Rest, `rest_attrs`, and `rest_children` — Open KDL
 
 Use these together when the known part of a node should remain typed while
-future KDL remains lossless:
+future string arguments, keyed attributes, and child nodes remain lossless:
 
 ```rust
 use std::collections::BTreeMap;
@@ -559,6 +584,9 @@ use kdl_config::{KdlNode, Value};
 #[derive(KdlNode)]
 #[kdl(node = "lifecycle", deny_unknown)]
 struct Lifecycle {
+    #[kdl(attr, positional = "rest", identifier)]
+    extra_args: Vec<String>,
+
     #[kdl(attr)]
     prevent_destroy: bool,
 
@@ -570,9 +598,13 @@ struct Lifecycle {
 }
 ```
 
-All modeled fields parse first. The residual fields receive only unclaimed
-keyed attributes and child nodes. This lets `deny_unknown` continue catching
-unknown positional arguments without rejecting retained future additions.
+Positional rest is an ordinary modeled field. It claims every positional
+argument, cannot coexist with indexed positional fields, and may use
+`identifier` to retain bare-legal strings. The residual fields receive only
+unclaimed keyed attributes and child nodes.
+
+Without positional rest, `deny_unknown` continues to catch unknown positional
+arguments. With it, all three surfaces are retained.
 
 Use the exact field types shown above. Each residual attribute may appear once
 on a named struct and does not take placement, naming, conversion, default, or

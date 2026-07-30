@@ -125,6 +125,40 @@ Users only need to depend on `kdl-config`; derive macros are re-exported automat
 | `DeepMerge` | Merge one typed value onto another (`self.deep_merge(other)`). |
 | `PartialConfig<T>` | Apply an optional overlay shape to a complete base config (`apply_to`). |
 
+### Open Choice Enums
+
+Use one `#[kdl(fallback)]` variant when a choice enum has known cases but must
+also retain nodes introduced by other producers:
+
+```rust
+use kdl_config::{KdlChoice, KdlNode};
+
+#[derive(KdlChoice)]
+enum Provider {
+    #[kdl(name = "aws")]
+    Aws(AwsProvider),
+
+    #[kdl(fallback)]
+    Other(Box<KdlNode>),
+}
+```
+
+The fallback must be a single-field tuple variant containing `KdlNode` or
+`Box<KdlNode>`. The boxed form keeps the enum compact and is usually the better
+default. Explicit variants are tried first. A fallback therefore accepts every
+other node name without weakening the typed cases.
+
+An unchanged fallback node retains its original syntax, comments, and
+formatting in round-trip mode. Semantic changes are applied from the caller's
+`KdlNode` AST, so formatting the mutation leaves untouched is retained.
+Canonical rendering formats the captured subtree normally. Its schema branch
+is an unnamed, open node.
+
+On a parent, explicitly named child fields claim their nodes before
+`children_any`, regardless of declaration order. Use one fallback
+`children_any` field at a given structural level; two wildcard fields would
+describe the same input.
+
 ## Features
 
 - **Declarative Mapping**: Use derive macros to map KDL nodes to Rust structs and enums.
@@ -227,6 +261,11 @@ struct Config {
 ```kdl
 config "main" "docs" "api"
 ```
+
+Add `identifier` when bare-legal strings should remain bare and other strings
+should remain quoted. A positional rest field can serve as the positional
+capture surface for open KDL, but it claims every positional argument and
+cannot be combined with indexed positional fields.
 
 ## Children Maps
 
@@ -821,6 +860,10 @@ use kdl_config::{KdlNode, Value};
 #[derive(KdlNode)]
 #[kdl(node = "lifecycle", sort = "declaration", deny_unknown)]
 struct Lifecycle {
+    /// Positional arguments not modeled individually.
+    #[kdl(attr, positional = "rest", identifier)]
+    extra_args: Vec<String>,
+
     #[kdl(attr)]
     prevent_destroy: bool,
 
@@ -839,13 +882,18 @@ represented as `Value::Array`. `rest_children` requires `Vec<KdlNode>` and
 keeps child order. Each capture attribute may appear at most once on a named
 struct.
 
-Modeled fields claim their input first. The residual fields then capture only
-what remains, so they work with `deny_unknown` while unknown positional
-arguments still produce an error. Canonical rendering writes captured
-attributes after modeled attributes in key order and captured children after
-modeled children in source order. Round-trip updates leave unchanged residual
-entries in the original AST, preserving their authored representation,
-comments, and subtree formatting.
+When open positionals are strings, positional rest, `rest_attrs`, and
+`rest_children` cover all three KDL input surfaces. Positional rest is an
+ordinary modeled field: it claims all positional arguments and may apply
+conversions such as `identifier`. The residual fields receive only keyed
+attributes and child nodes left unclaimed by modeled fields.
+
+Without positional rest, `deny_unknown` continues to reject unknown
+positional arguments. Canonical rendering writes captured attributes after
+modeled attributes in key order and captured children after modeled children
+in source order. Round-trip updates leave unchanged residual entries in the
+original AST, preserving their authored representation, comments, and subtree
+formatting.
 
 Generated schemas set `deny_unknown` to `false` when either residual field is
 present. The schema model has one node-wide switch; runtime decoding remains

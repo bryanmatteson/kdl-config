@@ -85,8 +85,8 @@ pub use render::{
     value_to_kdl_values, with_bare_identifiers, write_indent,
 };
 pub use residual::{
-    capture_rest_attrs, capture_rest_children, render_captured_node, update_rest_attrs,
-    update_rest_children,
+    capture_rest_attrs, capture_rest_children, render_captured_node, update_captured_node,
+    update_rest_attrs, update_rest_children,
 };
 pub use resolve::{decode_at, decode_at_with_config, node_at};
 pub use round_trip::{

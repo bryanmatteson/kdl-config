@@ -29,6 +29,7 @@ pub fn generate_update_impl(
 ) -> TokenStream {
     let struct_name_str = struct_name.to_string();
     let struct_overrides = crate::parse_gen::generate_struct_overrides(struct_attrs);
+    let reserved_child_names = reserved_child_names(fields);
 
     let mut update_fields_non_bool = Vec::new();
     let mut update_fields_bool = Vec::new();
@@ -36,7 +37,13 @@ pub fn generate_update_impl(
         .iter()
         .filter(|field| !field.is_skipped && !field.rest_attrs && !field.rest_children)
     {
-        let tokens = generate_field_update(field, struct_name, struct_attrs, accessor);
+        let tokens = generate_field_update(
+            field,
+            struct_name,
+            struct_attrs,
+            accessor,
+            &reserved_child_names,
+        );
         if field.is_bool {
             update_fields_bool.push(tokens);
         } else {
@@ -134,6 +141,7 @@ pub(crate) fn generate_field_update(
     struct_name: &syn::Ident,
     struct_attrs: &StructAttrs,
     accessor: fn(&FieldInfo) -> FieldAccessor,
+    reserved_child_names: &[String],
 ) -> TokenStream {
     if field.rest_attrs || field.rest_children {
         return quote! {};
@@ -205,8 +213,12 @@ pub(crate) fn generate_field_update(
         match render_placement {
             RenderPlacement::Attr => generate_update_attr(field, &access),
             RenderPlacement::Value => generate_update_value(field, &access),
-            RenderPlacement::Child => generate_update_child(field, &access, &struct_name_str),
-            RenderPlacement::Children => generate_update_children(field, &access, &struct_name_str),
+            RenderPlacement::Child => {
+                generate_update_child(field, &access, &struct_name_str, reserved_child_names)
+            }
+            RenderPlacement::Children => {
+                generate_update_children(field, &access, &struct_name_str, reserved_child_names)
+            }
             RenderPlacement::Registry => {
                 generate_update_collection(field, &access, &struct_name_str)
             }
@@ -582,6 +594,12 @@ fn generate_update_attr(field: &FieldInfo, access: &FieldAccessor) -> TokenStrea
 fn generate_update_value(field: &FieldInfo, access: &FieldAccessor) -> TokenStream {
     let val_expr_elem = value_from_expr(field, quote! { value.clone() });
     let kdl_key = &field.kdl_key;
+    let child_names: Vec<&str> = std::iter::once(field.kdl_key.as_str())
+        .chain(field.kdl_aliases.iter().map(String::as_str))
+        .collect();
+    let child_matches = quote! {
+        [#(#child_names),*].contains(&child.base_name())
+    };
 
     if field.is_vec || field.is_option_vec {
         let reference = &access.reference;
@@ -591,7 +609,7 @@ fn generate_update_value(field: &FieldInfo, access: &FieldAccessor) -> TokenStre
                     let mut target_child: ::core::option::Option<&mut ::kdl_config::KdlNode> = None;
                     if let Some(children) = node.children_mut() {
                         for child in children.nodes_mut().iter_mut() {
-                            if child.base_name() == #kdl_key {
+                            if #child_matches {
                                 target_child = Some(child);
                                 break;
                             }
@@ -614,7 +632,7 @@ fn generate_update_value(field: &FieldInfo, access: &FieldAccessor) -> TokenStre
                     }
                 } else {
                     if let Some(children) = node.children_mut() {
-                        children.nodes_mut().retain(|child| child.base_name() != #kdl_key);
+                        children.nodes_mut().retain(|child| !(#child_matches));
                     }
                 }
             }
@@ -622,13 +640,13 @@ fn generate_update_value(field: &FieldInfo, access: &FieldAccessor) -> TokenStre
             quote! {
                 if (#reference).is_empty() {
                     if let Some(children) = node.children_mut() {
-                        children.nodes_mut().retain(|child| child.base_name() != #kdl_key);
+                        children.nodes_mut().retain(|child| !(#child_matches));
                     }
                 } else {
                 let mut target_child: ::core::option::Option<&mut ::kdl_config::KdlNode> = None;
                 if let Some(children) = node.children_mut() {
                     for child in children.nodes_mut().iter_mut() {
-                        if child.base_name() == #kdl_key {
+                        if #child_matches {
                             target_child = Some(child);
                             break;
                         }
@@ -659,7 +677,7 @@ fn generate_update_value(field: &FieldInfo, access: &FieldAccessor) -> TokenStre
                 let mut target_child: ::core::option::Option<&mut ::kdl_config::KdlNode> = None;
                 if let Some(children) = node.children_mut() {
                     for child in children.nodes_mut().iter_mut() {
-                        if child.base_name() == #kdl_key {
+                        if #child_matches {
                             target_child = Some(child);
                             break;
                         }
@@ -680,7 +698,7 @@ fn generate_update_value(field: &FieldInfo, access: &FieldAccessor) -> TokenStre
                 }
             } else {
                 if let Some(children) = node.children_mut() {
-                    children.nodes_mut().retain(|child| child.base_name() != #kdl_key);
+                    children.nodes_mut().retain(|child| !(#child_matches));
                 }
             }
         }
@@ -691,7 +709,7 @@ fn generate_update_value(field: &FieldInfo, access: &FieldAccessor) -> TokenStre
             let mut target_child: ::core::option::Option<&mut ::kdl_config::KdlNode> = None;
             if let Some(children) = node.children_mut() {
                 for child in children.nodes_mut().iter_mut() {
-                    if child.base_name() == #kdl_key {
+                    if #child_matches {
                         target_child = Some(child);
                         break;
                     }
@@ -747,8 +765,12 @@ fn generate_update_child(
     field: &FieldInfo,
     access: &FieldAccessor,
     struct_name: &str,
+    reserved_child_names: &[String],
 ) -> TokenStream {
     let kdl_key = &field.kdl_key;
+    let child_names: Vec<&str> = std::iter::once(field.kdl_key.as_str())
+        .chain(field.kdl_aliases.iter().map(String::as_str))
+        .collect();
     let child_matches = if field.placement.children_any {
         let value_ty = if field.is_optional {
             field
@@ -759,9 +781,10 @@ fn generate_update_child(
         };
         quote! {
             <#value_ty as ::kdl_config::KdlDecode>::accepts_node_name(child.base_name())
+                && ![#(#reserved_child_names),*].contains(&child.base_name())
         }
     } else {
-        quote! { child.base_name() == #kdl_key }
+        quote! { [#(#child_names),*].contains(&child.base_name()) }
     };
     let tagged_child = field.tag_attr.is_some() || !field.hoist_attrs.is_empty();
 
@@ -954,8 +977,12 @@ fn generate_update_children(
     field: &FieldInfo,
     access: &FieldAccessor,
     struct_name: &str,
+    reserved_child_names: &[String],
 ) -> TokenStream {
     let kdl_key = &field.kdl_key;
+    let child_names: Vec<&str> = std::iter::once(field.kdl_key.as_str())
+        .chain(field.kdl_aliases.iter().map(String::as_str))
+        .collect();
     let children_any = field.placement.children_any;
     let filter_expr = if children_any {
         let element_ty = if field.is_option_vec {
@@ -968,9 +995,10 @@ fn generate_update_children(
         };
         quote! {
             <#element_ty as ::kdl_config::KdlDecode>::accepts_node_name(child.base_name())
+                && ![#(#reserved_child_names),*].contains(&child.base_name())
         }
     } else {
-        quote! { child.base_name() == #kdl_key }
+        quote! { [#(#child_names),*].contains(&child.base_name()) }
     };
 
     if field.is_option_vec {
@@ -1050,6 +1078,40 @@ fn generate_update_children(
             }
         }
     }
+}
+
+fn reserved_child_names(fields: &[FieldInfo]) -> Vec<String> {
+    let mut names = Vec::new();
+    for field in fields.iter().filter(|field| {
+        !field.is_skipped
+            && !field.rest_attrs
+            && !field.rest_children
+            && !field.placement.children_any
+    }) {
+        match field_kind(field) {
+            FieldKind::Node | FieldKind::NodeVec => {
+                names.push(field.kdl_key.clone());
+                names.extend(field.kdl_aliases.iter().cloned());
+            }
+            FieldKind::ValueScalar | FieldKind::ValueVec if field.placement.value => {
+                names.push(field.kdl_key.clone());
+                names.extend(field.kdl_aliases.iter().cloned());
+            }
+            FieldKind::Collection => {
+                if let Some(collection) = &field.collection {
+                    match &collection.mode {
+                        CollectionMode::Registry { container } => names.push(container.clone()),
+                        CollectionMode::ChildrenMapNode { node } => names.push(node.clone()),
+                        CollectionMode::ChildrenMapAll => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
 }
 
 fn generate_update_collection(

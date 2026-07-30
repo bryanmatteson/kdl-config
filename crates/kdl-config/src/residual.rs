@@ -150,6 +150,17 @@ pub fn update_rest_children(node: &mut KdlNode, previous: &[KdlNode], current: &
         .extend(current[shared..].iter().cloned());
 }
 
+/// Replace a captured node only when its KDL meaning changed.
+///
+/// Leaving semantically unchanged nodes in the source AST preserves their
+/// exact representation, comments, and whitespace.
+#[doc(hidden)]
+pub fn update_captured_node(node: &mut KdlNode, current: &KdlNode) {
+    if !nodes_semantically_equal(node, current) {
+        *node = current.clone();
+    }
+}
+
 fn value_atoms(value: &Value) -> Vec<&Value> {
     match value {
         Value::Array(values) => values.iter().flat_map(value_atoms).collect(),

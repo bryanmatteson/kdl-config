@@ -6,6 +6,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-07-29
+
+### Added
+
+- `#[kdl(fallback)]` on a single `KdlChoice` newtype variant captures unmatched
+  nodes as `KdlNode` or `Box<KdlNode>`. Explicit variants remain typed and take
+  precedence.
+
+### Fixed
+
+- Explicitly modeled child fields now claim their canonical names and aliases
+  before `children_any`, including when its choice has a wildcard fallback.
+
 ## [0.4.3] - 2026-07-29
 
 ### Added
@@ -95,7 +108,8 @@ All notable changes to this project are documented here. The format follows
 - `Identifier`, a validated string newtype that renders as a bare KDL
   identifier in canonical and round-trip output.
 
-[Unreleased]: https://github.com/bryanmatteson/kdl-config/compare/v0.4.3...HEAD
+[Unreleased]: https://github.com/bryanmatteson/kdl-config/compare/v0.4.4...HEAD
+[0.4.4]: https://github.com/bryanmatteson/kdl-config/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/bryanmatteson/kdl-config/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/bryanmatteson/kdl-config/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/bryanmatteson/kdl-config/compare/v0.4.0...v0.4.1

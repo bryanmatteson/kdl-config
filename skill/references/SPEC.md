@@ -95,6 +95,11 @@ domain identifiers from one-word prose.
 | `rest_attrs` | `BTreeMap<String, Value>` | Captures keyed attributes not claimed by modeled fields. Repeated keys become `Value::Array`. |
 | `rest_children` | `Vec<KdlNode>` | Captures child nodes not claimed by modeled fields, in source order. |
 
+`#[kdl(attr, positional = "rest", identifier)]` on `Vec<String>` is the
+corresponding open string-positional surface. It is a modeled placement rather
+than a residual attribute: it claims all positional arguments and cannot
+coexist with indexed positional fields.
+
 **No explicit placement → `default_placement` applies.** With `exhaustive` (default): tries attr → positional → value → child, accepts first match.
 
 Derived node and choice types expose their accepted names to
@@ -353,6 +358,22 @@ Wrong rule families for a field type are compile-time errors (for example numeri
 | Attribute | Syntax | Purpose |
 |---|---|---|
 | `name` / `rename` | `= "node_name"` | Override the node name for this variant |
+| `fallback` | bare | Capture any node not matched by an explicit variant as `KdlNode` or `Box<KdlNode>` |
+
+A choice enum may contain one fallback. It must be a single-field tuple
+variant containing `KdlNode` or `Box<KdlNode>` and may not specify `name`,
+`rename`, or a serde rename. The boxed form avoids increasing the size of the
+whole enum to the size of `KdlNode`. Explicit variants are matched first. The
+fallback makes `accepts_node_name` return true for every name and contributes
+an unnamed, open node branch to the schema.
+
+In round-trip mode, an unchanged fallback node remains in the source AST
+exactly as authored. Mutating the captured `KdlNode`'s semantic content
+replaces the source node with that AST, retaining formatting the mutation left
+intact. Canonical rendering formats the captured subtree normally. On a
+parent, explicitly modeled child fields claim their names before
+`children_any`, including a choice with a fallback. Only one wildcard
+`children_any` field should be used at a structural level.
 
 ---
 
@@ -538,3 +559,6 @@ ignored while the payload is decoded through the choice.
 - Cross-field numeric comparisons between mismatched field types
 - `default = <non-literal>` (only int, float, bool, string accepted)
 - `positional = "bad"` (only integer or `"rest"`/`"*"`)
+- More than one `KdlChoice` fallback
+- A `KdlChoice` fallback with a name override or a payload other than one
+  `KdlNode` or `Box<KdlNode>`

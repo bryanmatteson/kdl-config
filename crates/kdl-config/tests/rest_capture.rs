@@ -39,6 +39,17 @@ struct ChildResidualOnly {
     extra: Vec<KdlNode>,
 }
 
+#[derive(Debug, Clone, PartialEq, kdl_config::KdlNode)]
+#[kdl(node = "surfaces", deny_unknown)]
+struct AllCaptureSurfaces {
+    #[kdl(attr, positional = "rest", identifier)]
+    extra_args: Vec<String>,
+    #[kdl(rest_attrs)]
+    extra_attrs: BTreeMap<String, Value>,
+    #[kdl(rest_children)]
+    extra_children: Vec<KdlNode>,
+}
+
 #[test]
 fn captures_only_unclaimed_keyed_attrs_and_children() {
     let lifecycle = parse_str::<Lifecycle>(
@@ -74,6 +85,44 @@ fn each_residual_field_claims_only_its_own_surface() {
     assert!(parse_str::<ChildResidualOnly>("children future=1").is_err());
 
     assert!(parse_str::<Lifecycle>("lifecycle unexpected").is_err());
+}
+
+#[test]
+fn positional_rest_completes_the_three_capture_surfaces() {
+    let captured = parse_str::<AllCaptureSurfaces>(
+        r#"surfaces future_flag "two words" count=2 {
+    future_block enabled=#true
+}"#,
+    )
+    .unwrap();
+
+    assert_eq!(captured.extra_args, ["future_flag", "two words"]);
+    assert_eq!(captured.extra_attrs.get("count"), Some(&Value::Int(2)));
+    assert_eq!(captured.extra_children.len(), 1);
+    assert_eq!(
+        to_kdl(&captured, "surfaces"),
+        "surfaces future_flag \"two words\" count=2 {\n    future_block enabled=#true\n}"
+    );
+}
+
+#[test]
+fn positional_rest_roundtrip_retains_bare_identifier_arguments() {
+    let source = "surfaces future_flag count=2 {\n    future_block enabled=#true\n}\n";
+    let mut parsed = parse_str_roundtrip::<AllCaptureSurfaces>(source).unwrap();
+    parsed
+        .value_mut()
+        .extra_attrs
+        .insert("count".to_string(), Value::Int(3));
+
+    let rendered = parsed.to_kdl().unwrap();
+    assert!(
+        rendered.starts_with("surfaces future_flag count=3"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("future_block enabled=#true"),
+        "{rendered}"
+    );
 }
 
 #[test]

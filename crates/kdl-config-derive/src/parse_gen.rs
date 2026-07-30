@@ -61,9 +61,14 @@ pub fn generate_parse_impl(
 
     let struct_overrides = generate_struct_overrides(struct_attrs);
 
-    let field_parsers: Vec<TokenStream> = fields
+    let ordinary_field_parsers = fields
         .iter()
-        .filter(|field| !field.rest_attrs && !field.rest_children)
+        .filter(|field| !field.rest_attrs && !field.rest_children && !field.placement.children_any);
+    let catch_all_field_parsers = fields
+        .iter()
+        .filter(|field| !field.rest_attrs && !field.rest_children && field.placement.children_any);
+    let field_parsers: Vec<TokenStream> = ordinary_field_parsers
+        .chain(catch_all_field_parsers)
         .map(|field| generate_field_parser(field, &struct_name_str))
         .collect();
     let rest_captures: Vec<TokenStream> = fields
@@ -1835,6 +1840,9 @@ fn generate_node_parser(
     let explicit_child_loop = if field.placement.children_any {
         quote! {
             for (child_index, #child_ident) in node.iter_children().enumerate() {
+                if claims.is_child_claimed(child_index) {
+                    continue;
+                }
                 let child_ctx = ctx.with_child_at(node, child_index);
                 #tagged_child_prep
                 #inject_prep
@@ -2160,6 +2168,9 @@ fn generate_node_vec_parser(
                 ::kdl_config::DefaultPlacement::Exhaustive | ::kdl_config::DefaultPlacement::Child => {
                     let mut #values_ident: Vec<#elem_ty> = Vec::new();
                     for (child_index, #child_ident) in node.iter_children().enumerate() {
+                        if claims.is_child_claimed(child_index) {
+                            continue;
+                        }
                         let child_ctx = ctx.with_child_at(node, child_index);
                         #inject_prep
                         let parsed = <#elem_ty as ::kdl_config::KdlDecode>::decode(#decode_target, &child_ctx)
@@ -2192,6 +2203,9 @@ fn generate_node_vec_parser(
         } else {
             let mut #values_ident = Vec::new();
             for (child_index, #child_ident) in node.iter_children().enumerate() {
+                if claims.is_child_claimed(child_index) {
+                    continue;
+                }
                 if !#children_any && #child_ident.name_str() != #kdl_key {
                     continue;
                 }

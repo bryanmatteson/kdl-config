@@ -348,6 +348,9 @@ enum Step {
     #[kdl(name = "transform")]
     Transform(TransformStep),
 
+    #[kdl(fallback)]
+    Other(Box<kdl_config::KdlNode>),
+
     Skip,
 }
 ```
@@ -356,9 +359,16 @@ enum Step {
 pipeline {
     fetch url="https://example.com"
     transform format="json"
+    third-party enabled=#true
     skip
 }
 ```
+
+Use a fallback only when the node vocabulary is genuinely open. It must be one
+single-field tuple variant containing `KdlNode` or `Box<KdlNode>`. Prefer the
+boxed form to keep the enum compact. Explicit variants win; semantic round-trip
+updates retain formatting represented by the fallback's `KdlNode` AST.
+Canonical rendering formats the captured subtree normally.
 
 ### `KdlMerge`
 
@@ -557,12 +567,18 @@ Use for heterogeneous entries selected by node name. The field claims only
 names accepted by its choice type, leaving unrelated children available to
 other fields on the parent.
 
-#### `rest_attrs` / `rest_children`
+With a `#[kdl(fallback)]` choice, explicitly modeled sibling fields claim their
+names first. Use one fallback `children_any` field at a structural level.
 
-Use residual capture when a typed surface must retain KDL introduced by a
-newer producer:
+#### Positional Rest, `rest_attrs`, and `rest_children`
+
+Use this combination when a typed surface must retain string positionals,
+keyed attributes, and child nodes introduced by a newer producer:
 
 ```rust
+#[kdl(attr, positional = "rest", identifier)]
+extra_args: Vec<String>,
+
 #[kdl(rest_attrs)]
 extra: BTreeMap<String, Value>,
 
@@ -570,9 +586,11 @@ extra: BTreeMap<String, Value>,
 extra_blocks: Vec<KdlNode>,
 ```
 
+Positional rest claims every positional argument and cannot coexist with
+indexed positional fields. `identifier` keeps bare-legal arguments bare.
 Modeled fields claim their input first. `rest_attrs` then captures unclaimed
-keyed attributes, and `rest_children` captures unclaimed child nodes.
-`deny_unknown` still rejects unclaimed positional arguments.
+keyed attributes, and `rest_children` captures unclaimed child nodes. Without
+positional rest, `deny_unknown` still rejects unclaimed positional arguments.
 
 Use each attribute at most once on a named struct. The types are exact:
 `BTreeMap<String, Value>` and `Vec<KdlNode>`. Canonical output places captured

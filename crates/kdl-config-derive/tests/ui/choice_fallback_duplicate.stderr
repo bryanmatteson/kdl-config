@@ -1,0 +1,6 @@
+error: KdlChoice supports at most one #[kdl(fallback)] variant
+ --> tests/ui/choice_fallback_duplicate.rs:8:5
+  |
+8 | /     #[kdl(fallback)]
+9 | |     Second(KdlNode),
+  | |___________________^

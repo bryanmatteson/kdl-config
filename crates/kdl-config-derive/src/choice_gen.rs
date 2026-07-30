@@ -1,7 +1,7 @@
 use proc_macro2::TokenStream;
 use quote::quote;
 use syn::spanned::Spanned;
-use syn::{Attribute, Data, DeriveInput, Fields};
+use syn::{Attribute, Data, DeriveInput, Fields, Type};
 
 use crate::attrs::{RenameStrategy, serde_rename_all_from_attrs, serde_rename_from_attrs};
 
@@ -15,11 +15,18 @@ struct ChoiceEnumAttrs {
 #[derive(Debug, Default)]
 struct ChoiceVariantAttrs {
     name: Option<String>,
+    fallback: bool,
 }
 
 enum VariantKind {
     Newtype(Box<syn::Type>),
     Unit,
+    Fallback(FallbackStorage),
+}
+
+enum FallbackStorage {
+    Direct,
+    Boxed,
 }
 
 struct ChoiceVariantInfo {
@@ -49,23 +56,58 @@ pub fn generate_kdl_choice_impl(
     let expand_fragments = enum_attrs.fragments.unwrap_or(true);
 
     let mut variants: Vec<ChoiceVariantInfo> = Vec::new();
+    let mut has_fallback = false;
 
     for variant in &data_enum.variants {
-        let variant_attrs = parse_choice_variant_attrs(&variant.attrs)?;
+        let variant_attrs = parse_choice_variant_attrs(variant)?;
+        if variant_attrs.fallback && has_fallback {
+            return Err(syn::Error::new_spanned(
+                variant,
+                "KdlChoice supports at most one #[kdl(fallback)] variant",
+            ));
+        }
+        if variant_attrs.fallback && variant_attrs.name.is_some() {
+            return Err(syn::Error::new_spanned(
+                variant,
+                "a KdlChoice fallback variant cannot specify name or rename",
+            ));
+        }
+
         let kdl_name = variant_attrs
             .name
             .unwrap_or_else(|| enum_attrs.rename_all.apply(&variant.ident.to_string()));
 
-        let kind = match &variant.fields {
-            Fields::Unnamed(fields) if fields.unnamed.len() == 1 => {
-                VariantKind::Newtype(Box::new(fields.unnamed.first().unwrap().ty.clone()))
+        let kind = if variant_attrs.fallback {
+            match &variant.fields {
+                Fields::Unnamed(fields)
+                    if fields.unnamed.len() == 1
+                        && fallback_storage(&fields.unnamed.first().unwrap().ty).is_some() =>
+                {
+                    has_fallback = true;
+                    VariantKind::Fallback(
+                        fallback_storage(&fields.unnamed.first().unwrap().ty)
+                            .expect("fallback storage was checked"),
+                    )
+                }
+                _ => {
+                    return Err(syn::Error::new_spanned(
+                        variant,
+                        "a KdlChoice fallback variant must contain KdlNode or Box<KdlNode>",
+                    ));
+                }
             }
-            Fields::Unit => VariantKind::Unit,
-            _ => {
-                return Err(syn::Error::new_spanned(
-                    variant,
-                    "KdlChoice variants must be newtype (single unnamed field) or unit",
-                ));
+        } else {
+            match &variant.fields {
+                Fields::Unnamed(fields) if fields.unnamed.len() == 1 => {
+                    VariantKind::Newtype(Box::new(fields.unnamed.first().unwrap().ty.clone()))
+                }
+                Fields::Unit => VariantKind::Unit,
+                _ => {
+                    return Err(syn::Error::new_spanned(
+                        variant,
+                        "KdlChoice variants must be newtype (single unnamed field) or unit",
+                    ));
+                }
             }
         };
 
@@ -78,21 +120,21 @@ pub fn generate_kdl_choice_impl(
 
     let parse_arms: Vec<TokenStream> = variants
         .iter()
-        .map(|variant| {
+        .filter_map(|variant| {
             let ident = &variant.ident;
             let kdl_name = &variant.kdl_name;
             match &variant.kind {
                 VariantKind::Newtype(ty) => {
-                    quote! {
+                    Some(quote! {
                         #kdl_name => {
                             let payload_ctx = ctx.with_any_name();
                             let inner = <#ty as ::kdl_config::KdlDecode>::decode(node, &payload_ctx)?;
                             return Ok(Self::#ident(inner));
                         }
-                    }
+                    })
                 }
                 VariantKind::Unit => {
-                    quote! {
+                    Some(quote! {
                         #kdl_name => {
                             if !node.args().is_empty() || !node.attrs().is_empty() || node.iter_children().next().is_some() {
                                 return Err(::kdl_config::KdlConfigError::custom(
@@ -102,13 +144,35 @@ pub fn generate_kdl_choice_impl(
                             }
                             return Ok(Self::#ident);
                         }
-                    }
+                    })
                 }
+                VariantKind::Fallback(_) => None,
             }
         })
         .collect();
 
-    let valid_variant_names: Vec<&str> = variants.iter().map(|v| v.kdl_name.as_str()).collect();
+    let valid_variant_names: Vec<&str> = variants
+        .iter()
+        .filter(|variant| !matches!(&variant.kind, VariantKind::Fallback(_)))
+        .map(|variant| variant.kdl_name.as_str())
+        .collect();
+    let fallback_parse = variants
+        .iter()
+        .find(|variant| matches!(&variant.kind, VariantKind::Fallback(_)))
+        .map(|variant| {
+            let ident = &variant.ident;
+            let node = match &variant.kind {
+                VariantKind::Fallback(FallbackStorage::Direct) => quote! { node.clone() },
+                VariantKind::Fallback(FallbackStorage::Boxed) => {
+                    quote! { ::std::boxed::Box::new(node.clone()) }
+                }
+                _ => unreachable!("filtered to fallback variants"),
+            };
+            quote! {
+                return Ok(Self::#ident(#node));
+            }
+        })
+        .unwrap_or_else(|| quote! {});
 
     let render_arms: Vec<TokenStream> = variants
         .iter()
@@ -130,6 +194,21 @@ pub fn generate_kdl_choice_impl(
                                 ::kdl_config::Modifier::Inherit,
                             ).render();
                             w.write_str(&rendered)?;
+                            Ok(())
+                        }
+                    }
+                }
+                VariantKind::Fallback(_) => {
+                    quote! {
+                        Self::#ident(inner) => {
+                            let rendered = ::kdl_config::render_captured_node(inner);
+                            for (line_index, line) in rendered.lines().enumerate() {
+                                if line_index > 0 {
+                                    w.write_str("\n")?;
+                                }
+                                ::kdl_config::write_indent(w, indent)?;
+                                w.write_str(line)?;
+                            }
                             Ok(())
                         }
                     }
@@ -160,6 +239,13 @@ pub fn generate_kdl_choice_impl(
                             if let Some(children) = node.children_mut() {
                                 children.nodes_mut().clear();
                             }
+                        }
+                    }
+                }
+                VariantKind::Fallback(_) => {
+                    quote! {
+                        Self::#ident(inner) => {
+                            ::kdl_config::update_captured_node(node, inner);
                         }
                     }
                 }
@@ -208,6 +294,13 @@ pub fn generate_kdl_choice_impl(
                         }
                     }
                 }
+                VariantKind::Fallback(_) => {
+                    quote! {
+                        ::kdl_config::schema::SchemaRef::Inline(
+                            ::kdl_config::schema::KdlNodeSchema::default()
+                        )
+                    }
+                }
             }
         })
         .collect();
@@ -218,9 +311,22 @@ pub fn generate_kdl_choice_impl(
             VariantKind::Newtype(ty) => Some(quote! {
                 <#ty as ::kdl_config::schema::KdlSchema>::register_definitions(registry);
             }),
-            VariantKind::Unit => None,
+            VariantKind::Unit | VariantKind::Fallback(_) => None,
         })
         .collect();
+    let accepts_node_name = if has_fallback {
+        quote! {
+            let _ = name;
+            true
+        }
+    } else {
+        quote! {
+            match name {
+                #(#valid_variant_names => true,)*
+                _ => false,
+            }
+        }
+    };
 
     let schema_impl = if include_schema {
         quote! {
@@ -246,10 +352,7 @@ pub fn generate_kdl_choice_impl(
             const EXPAND_FRAGMENTS: bool = #expand_fragments;
 
             fn accepts_node_name(name: &str) -> bool {
-                match name {
-                    #(#valid_variant_names => true,)*
-                    _ => false,
-                }
+                #accepts_node_name
             }
 
             #[allow(clippy::result_large_err)]
@@ -264,6 +367,7 @@ pub fn generate_kdl_choice_impl(
                         #(#parse_arms)*
                         _ => {}
                     }
+                    #fallback_parse
 
                     Err(::kdl_config::KdlConfigError::no_matching_choice(
                         #enum_name_str,
@@ -387,10 +491,10 @@ fn apply_choice_enum_meta(
     Ok(())
 }
 
-fn parse_choice_variant_attrs(attrs: &[Attribute]) -> syn::Result<ChoiceVariantAttrs> {
+fn parse_choice_variant_attrs(variant: &syn::Variant) -> syn::Result<ChoiceVariantAttrs> {
     let mut result = ChoiceVariantAttrs::default();
 
-    for attr in attrs {
+    for attr in &variant.attrs {
         if !attr.path().is_ident("kdl") {
             continue;
         }
@@ -398,10 +502,16 @@ fn parse_choice_variant_attrs(attrs: &[Attribute]) -> syn::Result<ChoiceVariantA
         attr.parse_nested_meta(|meta| apply_choice_variant_meta(meta, &mut result))?;
     }
 
-    if result.name.is_none()
-        && let Some(rename) = serde_rename_from_attrs(attrs)?
-    {
-        result.name = Some(rename);
+    if let Some(rename) = serde_rename_from_attrs(&variant.attrs)? {
+        if result.fallback {
+            return Err(syn::Error::new_spanned(
+                variant,
+                "a KdlChoice fallback variant cannot specify a serde rename",
+            ));
+        }
+        if result.name.is_none() {
+            result.name = Some(rename);
+        }
     }
 
     Ok(result)
@@ -421,6 +531,20 @@ fn apply_choice_variant_meta(
     if meta.path.is_ident("name") || meta.path.is_ident("rename") {
         let lit: syn::LitStr = meta.value()?.parse()?;
         result.name = Some(lit.value());
+    } else if meta.path.is_ident("fallback") {
+        if result.fallback {
+            return Err(syn::Error::new(
+                meta.path.span(),
+                "fallback may be specified once",
+            ));
+        }
+        if !meta.input.is_empty() && !meta.input.peek(syn::Token![,]) {
+            return Err(syn::Error::new(
+                meta.path.span(),
+                "fallback is a bare marker",
+            ));
+        }
+        result.fallback = true;
     } else {
         return Err(syn::Error::new(
             meta.path.span(),
@@ -429,4 +553,40 @@ fn apply_choice_variant_meta(
     }
 
     Ok(())
+}
+
+fn fallback_storage(ty: &Type) -> Option<FallbackStorage> {
+    let Type::Path(type_path) = ty else {
+        return None;
+    };
+    let segment = type_path.path.segments.last()?;
+    if segment.ident == "KdlNode" {
+        return Some(FallbackStorage::Direct);
+    }
+    if segment.ident != "Box" {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments else {
+        return None;
+    };
+    let mut arguments = arguments.args.iter();
+    let syn::GenericArgument::Type(inner) = arguments.next()? else {
+        return None;
+    };
+    if arguments.next().is_none() && is_kdl_node_type(inner) {
+        Some(FallbackStorage::Boxed)
+    } else {
+        None
+    }
+}
+
+fn is_kdl_node_type(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Path(type_path)
+            if type_path.path.segments.last().is_some_and(|segment| {
+                segment.ident == "KdlNode"
+                    && matches!(segment.arguments, syn::PathArguments::None)
+            })
+    )
 }

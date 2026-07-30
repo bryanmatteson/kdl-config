@@ -742,6 +742,7 @@ fn generate_update_arm(
                         enum_name,
                         struct_attrs,
                         FieldAccessor::binding,
+                        &[],
                     )
                 })
                 .collect();

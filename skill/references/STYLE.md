@@ -206,6 +206,10 @@ keep residuals after the modeled surface. Captured attrs are key-sorted;
 captured children retain source order. This keeps canonical output stable
 without disturbing authored residual syntax during round-trip updates.
 
+Use a `KdlChoice` fallback when the domain explicitly permits an open node
+vocabulary. Keep stable cases typed and place one raw-node fallback at the
+boundary. Prefer a closed choice when unknown names should be errors.
+
 ### 13. Use names for declarations and values for taxonomy
 
 Use declarations for reusable behavior and reusable config objects.

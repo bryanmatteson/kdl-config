@@ -1,0 +1,6 @@
+error: a KdlChoice fallback variant cannot specify name or rename
+ --> tests/ui/choice_fallback_named.rs:6:5
+  |
+6 | /     #[kdl(fallback, name = "other")]
+7 | |     Other(KdlNode),
+  | |__________________^
