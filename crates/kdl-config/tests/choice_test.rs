@@ -118,7 +118,7 @@ fn children_any_roundtrip_updates_only_matching_children() {
 
     let rendered = parsed.to_kdl().unwrap();
     assert!(rendered.contains("version 1"), "{rendered}");
-    assert!(rendered.contains("data label=new"), "{rendered}");
+    assert!(rendered.contains("data label=\"new\""), "{rendered}");
 }
 
 #[test]
@@ -130,7 +130,7 @@ fn scalar_children_any_roundtrip_updates_only_its_matching_child() {
 
     let rendered = parsed.to_kdl().unwrap();
     assert!(rendered.contains("version 1"), "{rendered}");
-    assert!(rendered.contains("data label=new"), "{rendered}");
+    assert!(rendered.contains("data label=\"new\""), "{rendered}");
     assert_eq!(rendered.matches("data ").count(), 1, "{rendered}");
 }
 

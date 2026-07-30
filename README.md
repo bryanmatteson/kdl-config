@@ -13,7 +13,7 @@ Add the following to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-kdl-config = "0.4.2"
+kdl-config = "0.4.3"
 ```
 
 Optional features:
@@ -147,6 +147,7 @@ Users only need to depend on `kdl-config`; derive macros are re-exported automat
 - **Deny Unknown**: Reject unrecognized attributes and children with `deny_unknown`.
 - **Path Re-rooting**: Decode fields from nested paths with `path = "a.b"` or `path = "/a.b"`.
 - **Built-in Newtypes**: `Duration`, `Weight`, `PositiveCount`, `Identifier`, `LenientIdentifier`, and `Scalar<T>` for common config value patterns.
+- **Identifier Rendering**: Prefer bare syntax recursively with `#[kdl(bare_identifiers)]` or on selected string fields with `#[kdl(identifier)]`.
 - **Configurable Field Ordering**: `#[kdl(sort = "canonical" | "declaration" | "lexicographical")]` controls canonical KDL field order.
 - **Serde Integration**: Optional `serde` feature for serialization/deserialization of built-in newtypes.
 
@@ -721,6 +722,60 @@ assert_eq!(
 );
 ```
 
+For a surface where every legal plain string should prefer bare syntax, set
+`bare_identifiers` once on the root type:
+
+```rust
+use kdl_config::KdlNode;
+
+#[derive(KdlNode)]
+#[kdl(node = "config", bare_identifiers)]
+struct Config {
+    #[kdl(attr)]
+    kind: String,
+    #[kdl(child)]
+    input: Input,
+}
+```
+
+The policy is recursive during canonical rendering and round-trip updates.
+`string` renders bare, while `list(string)`, `./modules/networking`, and text
+containing spaces remain quoted. The policy applies to every plain `String`,
+including one-word prose. Keep using `Identifier` or `LenientIdentifier` on
+individual fields when identifier syntax is semantic and ordinary strings
+must remain quoted.
+
+For a selected field that should remain a plain string in the domain model,
+use the field-level `identifier` tag:
+
+```rust
+use kdl_config::KdlNode;
+
+#[derive(KdlNode)]
+#[kdl(node = "input")]
+struct Input {
+    #[kdl(attr, name = "type", identifier)]
+    ty: String,
+    #[kdl(attr)]
+    description: String,
+}
+
+let input = Input {
+    ty: "string".into(),
+    description: "kept".into(),
+};
+assert_eq!(
+    kdl_config::to_kdl(&input, "input"),
+    "input description=\"kept\" type=string"
+);
+```
+
+`#[kdl(identifier)]` accepts quoted or bare input and prefers bare output when
+the value is legal; values such as `list(string)` remain quoted. It supports
+`String`, `Option<String>`, `Vec<String>`, and `Option<Vec<String>>` in scalar
+placements. Use the strict `Identifier` newtype when invalid bare syntax
+should be rejected rather than quoted.
+
 ## Field Ordering
 
 Use the struct-level `sort` attribute to control canonical rendering:
@@ -753,6 +808,49 @@ key-sorted, while ordered collections preserve their iteration order.
 Round-trip updates continue to preserve authored source order; `sort` controls
 canonical rendering through `KdlRender`, `KdlEncode`, `to_kdl`, and
 `to_kdl_with_config`.
+
+## Capturing Unmodeled KDL
+
+Typed models can retain KDL added by newer producers without giving up typed
+access to the fields they already understand:
+
+```rust
+use std::collections::BTreeMap;
+use kdl_config::{KdlNode, Value};
+
+#[derive(KdlNode)]
+#[kdl(node = "lifecycle", sort = "declaration", deny_unknown)]
+struct Lifecycle {
+    #[kdl(attr)]
+    prevent_destroy: bool,
+
+    /// Keyed attributes not claimed by another field.
+    #[kdl(rest_attrs)]
+    extra: BTreeMap<String, Value>,
+
+    /// Child nodes not claimed by another field.
+    #[kdl(rest_children)]
+    extra_blocks: Vec<kdl_config::KdlNode>,
+}
+```
+
+`rest_attrs` requires `BTreeMap<String, Value>`. Repeated attributes are
+represented as `Value::Array`. `rest_children` requires `Vec<KdlNode>` and
+keeps child order. Each capture attribute may appear at most once on a named
+struct.
+
+Modeled fields claim their input first. The residual fields then capture only
+what remains, so they work with `deny_unknown` while unknown positional
+arguments still produce an error. Canonical rendering writes captured
+attributes after modeled attributes in key order and captured children after
+modeled children in source order. Round-trip updates leave unchanged residual
+entries in the original AST, preserving their authored representation,
+comments, and subtree formatting.
+
+Generated schemas set `deny_unknown` to `false` when either residual field is
+present. The schema model has one node-wide switch; runtime decoding remains
+surface-specific and rejects anything the available residual fields do not
+cover.
 
 ## Layered Configs
 

@@ -63,7 +63,25 @@ pub fn generate_parse_impl(
 
     let field_parsers: Vec<TokenStream> = fields
         .iter()
+        .filter(|field| !field.rest_attrs && !field.rest_children)
         .map(|field| generate_field_parser(field, &struct_name_str))
+        .collect();
+    let rest_captures: Vec<TokenStream> = fields
+        .iter()
+        .filter_map(|field| {
+            let ident = &field.ident;
+            if field.rest_attrs {
+                Some(quote! {
+                    let #ident = ::kdl_config::capture_rest_attrs(node, &mut claims);
+                })
+            } else if field.rest_children {
+                Some(quote! {
+                    let #ident = ::kdl_config::capture_rest_children(node, &mut claims);
+                })
+            } else {
+                None
+            }
+        })
         .collect();
 
     let skip_marks: Vec<TokenStream> = skipped_infos
@@ -75,11 +93,14 @@ pub fn generate_parse_impl(
 
     let mut valid_attr_keys: Vec<String> = fields
         .iter()
-        .filter(|f| !f.is_skipped)
+        .filter(|f| !f.is_skipped && !f.rest_attrs && !f.rest_children)
         .filter(|f| matches!(field_kind(f), FieldKind::ValueScalar | FieldKind::ValueVec))
         .flat_map(|f| std::iter::once(f.kdl_key.clone()).chain(f.kdl_aliases.iter().cloned()))
         .collect();
-    for field in fields.iter().filter(|f| !f.is_skipped) {
+    for field in fields
+        .iter()
+        .filter(|f| !f.is_skipped && !f.rest_attrs && !f.rest_children)
+    {
         if let Some(tag_attr) = field.tag_attr.as_ref() {
             valid_attr_keys.push(tag_attr.clone());
         }
@@ -89,7 +110,7 @@ pub fn generate_parse_impl(
     valid_attr_keys.dedup();
     let valid_child_names: Vec<String> = fields
         .iter()
-        .filter(|f| !f.is_skipped)
+        .filter(|f| !f.is_skipped && !f.rest_attrs && !f.rest_children)
         .filter(|f| {
             matches!(
                 field_kind(f),
@@ -100,7 +121,10 @@ pub fn generate_parse_impl(
         .collect();
 
     let mut alias_to_key: BTreeMap<String, String> = BTreeMap::new();
-    for field in fields.iter().filter(|f| !f.is_skipped) {
+    for field in fields
+        .iter()
+        .filter(|f| !f.is_skipped && !f.rest_attrs && !f.rest_children)
+    {
         for alias in &field.kdl_aliases {
             if alias == &field.kdl_key {
                 continue;
@@ -121,7 +145,10 @@ pub fn generate_parse_impl(
     }
     let alias_pairs: Vec<(String, String)> = alias_to_key.into_iter().collect();
     let mut attr_claims: BTreeMap<String, String> = BTreeMap::new();
-    for field in fields.iter().filter(|f| !f.is_skipped) {
+    for field in fields
+        .iter()
+        .filter(|f| !f.is_skipped && !f.rest_attrs && !f.rest_children)
+    {
         if matches!(
             field_kind(field),
             FieldKind::ValueScalar | FieldKind::ValueVec
@@ -212,6 +239,7 @@ pub fn generate_parse_impl(
 
                     #(#field_parsers)*
                     #(#skip_marks)*
+                    #(#rest_captures)*
 
                     if struct_config.deny_unknown {
                         claims.check_unknowns(node, #struct_name_str, &[#(#valid_attr_keys),*], &[#(#valid_child_names),*])?;
@@ -308,6 +336,9 @@ pub(crate) fn generate_struct_overrides(struct_attrs: &StructAttrs) -> TokenStre
 }
 
 pub(crate) fn generate_field_parser(field: &FieldInfo, struct_name: &str) -> TokenStream {
+    if field.rest_attrs || field.rest_children {
+        return quote! {};
+    }
     if (field.is_hashmap || field.is_btreemap) && field.collection.is_none() {
         return quote! { compile_error!("HashMap/BTreeMap fields require #[kdl(registry)] or #[kdl(children_map)]"); };
     }

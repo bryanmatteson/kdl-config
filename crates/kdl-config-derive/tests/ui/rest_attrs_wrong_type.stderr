@@ -1,0 +1,5 @@
+error: rest_attrs requires BTreeMap<String, Value>
+ --> tests/ui/rest_attrs_wrong_type.rs:6:6
+  |
+6 |     #[kdl(rest_attrs)]
+  |      ^^^^^^^^^^^^^^^^^

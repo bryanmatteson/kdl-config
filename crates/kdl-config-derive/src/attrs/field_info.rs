@@ -31,7 +31,10 @@ pub struct FieldInfo {
     pub is_bool: bool,
     pub is_modifier: bool,
     pub is_scalar: bool,
+    pub identifier: bool,
     pub is_skipped: bool,
+    pub rest_attrs: bool,
+    pub rest_children: bool,
     pub flatten: bool,
     pub path: Option<super::field::FieldPath>,
     pub map_node: Option<String>,
@@ -114,6 +117,12 @@ impl FieldInfo {
                 "tuple struct fields do not support flatten",
             ));
         }
+        if attrs.rest_attrs || attrs.rest_children {
+            return Err(syn::Error::new(
+                err_span,
+                "tuple struct fields do not support rest_attrs or rest_children",
+            ));
+        }
 
         if attrs.placement.attr
             || attrs.placement.keyed
@@ -155,6 +164,19 @@ impl FieldInfo {
                     .map(is_modifier_type)
                     .unwrap_or(false));
         let is_scalar = attrs.scalar;
+
+        if attrs.identifier && !is_identifier_field_type(&field.ty) {
+            return Err(syn::Error::new(
+                err_span,
+                "identifier requires String, Option<String>, Vec<String>, or Option<Vec<String>>",
+            ));
+        }
+        if attrs.identifier && (attrs.from.is_some() || attrs.try_from.is_some()) {
+            return Err(syn::Error::new(
+                err_span,
+                "identifier cannot be combined with from or try_from",
+            ));
+        }
 
         if is_vec || is_option_vec {
             return Err(syn::Error::new(
@@ -221,7 +243,10 @@ impl FieldInfo {
             is_bool,
             is_modifier,
             is_scalar,
+            identifier: attrs.identifier,
             is_skipped: attrs.skip,
+            rest_attrs: false,
+            rest_children: false,
             flatten: false,
             path: None,
             map_node: None,
@@ -295,7 +320,12 @@ impl FieldInfo {
             Some(true) => true,
             Some(false) => false,
             None => {
-                if is_bool || attrs.placement.registry || attrs.children_map {
+                if is_bool
+                    || attrs.placement.registry
+                    || attrs.children_map
+                    || attrs.rest_attrs
+                    || attrs.rest_children
+                {
                     false
                 } else {
                     !is_optional && !is_vec && !is_option_vec
@@ -340,7 +370,10 @@ impl FieldInfo {
             is_bool,
             is_modifier,
             is_scalar,
+            identifier: attrs.identifier,
             is_skipped: attrs.skip,
+            rest_attrs: attrs.rest_attrs,
+            rest_children: attrs.rest_children,
             flatten: attrs.flatten,
             path: attrs.path,
             map_node: attrs.map_node,
@@ -380,6 +413,81 @@ impl FieldInfo {
         is_registry_vec: bool,
         err_span: Span,
     ) -> syn::Result<()> {
+        if attrs.rest_attrs || attrs.rest_children {
+            if attrs.rest_attrs && attrs.rest_children {
+                return Err(syn::Error::new(
+                    err_span,
+                    "a field cannot capture both rest_attrs and rest_children",
+                ));
+            }
+            if attrs.rest_attrs && !is_rest_attrs_type(ty) {
+                return Err(syn::Error::new(
+                    err_span,
+                    "rest_attrs requires BTreeMap<String, Value>",
+                ));
+            }
+            if attrs.rest_children && !is_rest_children_type(ty) {
+                return Err(syn::Error::new(
+                    err_span,
+                    "rest_children requires Vec<KdlNode>",
+                ));
+            }
+            if has_any_placement(&attrs.placement)
+                || attrs.children_map
+                || attrs.flatten
+                || attrs.path.is_some()
+                || attrs.container.is_some()
+                || attrs.map_node.is_some()
+                || attrs.select.is_some()
+                || attrs.name.is_some()
+                || !attrs.aliases.is_empty()
+                || attrs.tag_attr.is_some()
+                || !attrs.hoist_attrs.is_empty()
+                || attrs.scalar
+                || attrs.identifier
+                || attrs.from.is_some()
+                || attrs.try_from.is_some()
+                || attrs.default.is_some()
+                || attrs.skip
+                || attrs.required.is_some()
+                || attrs.no_skip_serialize
+                || attrs.skip_serializing_if.is_some()
+                || attrs.bool_mode.is_some()
+                || attrs.flag_style.is_some()
+                || attrs.conflict.is_some()
+                || attrs.render.is_some()
+                || attrs.partial.is_some()
+                || attrs.merge.is_some()
+                || attrs.schema.skip
+                || attrs.schema.name.is_some()
+                || attrs.schema.rename.is_some()
+                || attrs.schema.required.is_some()
+                || attrs.schema.optional.is_some()
+                || attrs.schema.kind.is_some()
+                || attrs.schema.description.is_some()
+                || !attrs.schema.validations.is_empty()
+            {
+                return Err(syn::Error::new(
+                    err_span,
+                    "rest capture fields do not accept other field options",
+                ));
+            }
+            return Ok(());
+        }
+
+        if attrs.identifier && !is_identifier_field_type(ty) {
+            return Err(syn::Error::new(
+                err_span,
+                "identifier requires String, Option<String>, Vec<String>, or Option<Vec<String>>",
+            ));
+        }
+        if attrs.identifier && (attrs.from.is_some() || attrs.try_from.is_some()) {
+            return Err(syn::Error::new(
+                err_span,
+                "identifier cannot be combined with from or try_from",
+            ));
+        }
+
         // Schema type override validation
         if attrs.schema.kind.is_some() && !is_value_like {
             return Err(syn::Error::new(

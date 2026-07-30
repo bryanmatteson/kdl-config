@@ -33,6 +33,7 @@ All inside `#[kdl(...)]` on the struct.
 | `skip_serialize_none` | bare or `= bool` | — | off |
 | `skip_serialize_empty_collections` | bare or `= bool` | — | off |
 | `sort` | `= "policy"` | `canonical` `declaration` `lexicographical` | `canonical` |
+| `bare_identifiers` | bare or `= bool` | — | off |
 | `deny_unknown` | bare | — | off |
 | `fragments` | `= bool` | `true` `false` | on |
 | `validate` | `validate(func = "path")` or `validate(func("path"))` | fn path | — |
@@ -40,6 +41,11 @@ All inside `#[kdl(...)]` on the struct.
 | `schema(...)` | nested: `name`, `description`/`desc`, `deny_unknown`, `allow_unknown` | — | — |
 
 `sort` controls **canonical render order only** (`KdlRender`, `KdlEncode`, `to_kdl`). Round-trip updates preserve authored source order. Positionals keep their indexes; `HashMap` remains key-sorted; ordered collections keep iteration order.
+
+`bare_identifiers` recursively changes plain `String` rendering. Bare-legal
+values use bare syntax; all other values stay quoted. The policy applies
+during canonical rendering and round-trip updates. It does not distinguish
+domain identifiers from one-word prose.
 
 **Tagged enum only:**
 
@@ -82,11 +88,32 @@ All inside `#[kdl(...)]` on the struct.
 | `flatten` | (fields inline on parent) | Inlines nested struct's fields into parent node |
 | `modifier` | `+node` / `-node` / `!node` / `~node` | Captures merge modifier prefix. Type: `Modifier` or `Option<Modifier>`. At most one per struct. |
 
+**Residual capture** (named structs only):
+
+| Attribute | Rust type | Behavior |
+|---|---|---|
+| `rest_attrs` | `BTreeMap<String, Value>` | Captures keyed attributes not claimed by modeled fields. Repeated keys become `Value::Array`. |
+| `rest_children` | `Vec<KdlNode>` | Captures child nodes not claimed by modeled fields, in source order. |
+
 **No explicit placement → `default_placement` applies.** With `exhaustive` (default): tries attr → positional → value → child, accepts first match.
 
 Derived node and choice types expose their accepted names to
 `children_any`. Manual `KdlDecode` implementations may override
 `KdlDecode::accepts_node_name`; the default accepts any name.
+
+Modeled fields claim input before residual capture runs. Each residual
+attribute may appear at most once and cannot be combined with placement,
+naming, conversion, default, or serialization options. `deny_unknown` applies
+after residual capture, so unknown positional arguments remain errors.
+
+Canonical rendering places residual attrs after modeled attrs, sorted by key,
+and residual children after modeled children, preserving their stored order.
+Round-trip updates keep unchanged residual entries in the source AST so their
+representations, comments, and subtree formatting remain intact.
+
+Because `KdlNodeSchema` has one node-wide `deny_unknown` value, generated
+schemas set it to `false` when either residual field is present. Runtime
+decoding remains surface-specific.
 
 ### 3.2 Naming
 
@@ -238,11 +265,23 @@ Field ordering is struct-level only: see `sort` in §2.
 
 Both work with `Option<T>` and `Vec<T>` (conversion applies per element). Cannot use both simultaneously. Implies `scalar`.
 
-### 3.10 Scalar Hints
+### 3.10 Identifier Rendering
+
+`identifier` prefers bare syntax for one selected plain string field while
+retaining its Rust string type. It accepts quoted or bare input. During
+canonical rendering and round-trip updates, each bare-legal value renders
+unquoted; other values remain quoted.
+
+Supported types are `String`, `Option<String>`, `Vec<String>`, and
+`Option<Vec<String>>`. The attribute works with scalar placements and applies
+to each vector element independently. It cannot be combined with `from` or
+`try_from`. Use `Identifier` when non-bare values should be rejected.
+
+### 3.11 Scalar Hints
 
 `scalar` / `value_type` / `value_like` / `kdl_value` — all equivalent. Mark field as scalar (`FromKdlValue`) when the derive can't infer it from the type. Implied by `from`/`try_from`.
 
-### 3.11 Path Re-rooting
+### 3.12 Path Re-rooting
 
 | Syntax | Behavior |
 |---|---|
@@ -488,6 +527,9 @@ ignored while the payload is decoded through the choice.
 - `conflict = "append"` on scalar field
 - Multiple defaults (`default` + `default_fn`)
 - `from` + `try_from` simultaneously
+- `identifier` on a type other than `String`, `Option<String>`, `Vec<String>`,
+  or `Option<Vec<String>>`
+- `identifier` combined with `from` or `try_from`
 - `select(…)` + `selector = …` simultaneously
 - Invalid enum string for any mode attribute (including invalid `sort`)
 - Unknown `#[kdl(...)]` keys or wrong literal shapes

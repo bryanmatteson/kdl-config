@@ -6,6 +6,29 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-07-29
+
+### Added
+
+- `#[kdl(rest_attrs)]` and `#[kdl(rest_children)]` capture unclaimed keyed
+  attributes and child nodes without weakening the modeled fields around them.
+  Canonical output places captured attributes after modeled attributes in key
+  order and captured children after modeled children in source order.
+- Struct-level `#[kdl(bare_identifiers)]` recursively prefers bare syntax for
+  plain string values when they are legal KDL identifiers.
+- Field-level `#[kdl(identifier)]` gives selected `String`, `Option<String>`,
+  `Vec<String>`, and `Option<Vec<String>>` fields the same lenient rendering
+  without changing the Rust domain model.
+
+### Fixed
+
+- Round-trip updates retain the exact representation and formatting of
+  unchanged captured attributes and child subtrees.
+- Empty defaulted value vectors no longer add an empty child node during an
+  otherwise unrelated round-trip update.
+- Round-trip updates keep plain strings quoted while identifier newtypes retain
+  their requested bare representation.
+
 ## [0.4.2] - 2026-07-29
 
 ### Added
@@ -72,7 +95,8 @@ All notable changes to this project are documented here. The format follows
 - `Identifier`, a validated string newtype that renders as a bare KDL
   identifier in canonical and round-trip output.
 
-[Unreleased]: https://github.com/bryanmatteson/kdl-config/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/bryanmatteson/kdl-config/compare/v0.4.3...HEAD
+[0.4.3]: https://github.com/bryanmatteson/kdl-config/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/bryanmatteson/kdl-config/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/bryanmatteson/kdl-config/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/bryanmatteson/kdl-config/compare/v0.3.0...v0.4.0

@@ -45,7 +45,7 @@ fn roundtrip_preserves_implicit_child_placement() {
     parsed.value_mut().name = "new".to_string();
 
     let rendered = parsed.to_kdl().unwrap();
-    assert!(rendered.contains("name new"));
+    assert!(rendered.contains("name \"new\""));
     assert!(!rendered.contains("name=\"new\""));
     let reparsed = parse_str::<ExhaustiveRoundTrip>(&rendered).unwrap();
     assert_eq!(reparsed.name, "new");
@@ -64,7 +64,7 @@ fn document_roundtrip_keeps_implicit_scalar_mutations() {
     parsed.value_mut().name = "new".to_string();
 
     let rendered = parsed.to_kdl().unwrap();
-    assert_eq!(rendered.trim(), "name new");
+    assert_eq!(rendered.trim(), "name \"new\"");
     let reparsed =
         kdl_config::parse_str_with_config::<ExhaustiveRoundTrip>(&rendered, &config).unwrap();
     assert_eq!(reparsed.name, "new");

@@ -74,6 +74,18 @@ fn derive_kdl_node_impl(input: &DeriveInput) -> syn::Result<proc_macro2::TokenSt
                             "KdlNode supports at most one #[kdl(modifier)] field",
                         ));
                     }
+                    if field_infos.iter().filter(|info| info.rest_attrs).count() > 1 {
+                        return Err(syn::Error::new_spanned(
+                            struct_name,
+                            "KdlNode supports at most one #[kdl(rest_attrs)] field",
+                        ));
+                    }
+                    if field_infos.iter().filter(|info| info.rest_children).count() > 1 {
+                        return Err(syn::Error::new_spanned(
+                            struct_name,
+                            "KdlNode supports at most one #[kdl(rest_children)] field",
+                        ));
+                    }
 
                     let parse_impl = generate_parse_impl(
                         struct_name,
@@ -155,6 +167,13 @@ fn derive_kdl_node_impl(input: &DeriveInput) -> syn::Result<proc_macro2::TokenSt
                             None,
                             FieldAccessor::binding,
                         );
+                        let render_body = if struct_attrs.bare_identifiers {
+                            quote::quote! {
+                                ::kdl_config::with_bare_identifiers(|| #render_body)
+                            }
+                        } else {
+                            render_body
+                        };
 
                         let binding_defs: Vec<proc_macro2::TokenStream> = (0..tuple_values.len())
                             .map(|i| {

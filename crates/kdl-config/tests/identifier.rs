@@ -205,7 +205,7 @@ fn identifier_registry_roundtrip_updates_remove_key_quotes() {
 
     let rendered = parsed.to_kdl().unwrap();
     assert!(
-        rendered.contains("node n_23a6d70e description=kept"),
+        rendered.contains("node n_23a6d70e description=\"kept\""),
         "{rendered}"
     );
     assert!(!rendered.contains("\"n_23a6d70e\""));

@@ -863,8 +863,8 @@ fn single_use_local_roundtrip_updates_the_local_definition() {
     value.provider = Some("remote".into());
     value.from.as_mut().unwrap().value = "new-artifact".into();
     let rendered = roundtrip.to_kdl_fragment_aware().unwrap();
-    assert!(rendered.contains("&defaults source local provider=remote"));
-    assert!(rendered.contains("from value=new-artifact"));
+    assert!(rendered.contains("&defaults source local provider=\"remote\""));
+    assert!(rendered.contains("from value=\"new-artifact\""));
     assert!(rendered.contains("source app *defaults"));
     assert!(!rendered.contains("@arg"));
 }

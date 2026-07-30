@@ -9,7 +9,11 @@ use crate::attrs::{
 
 /// Generate a `Value::from(...)` expression, optionally converting through an intermediate type.
 fn value_from_expr(field: &FieldInfo, value_expr: TokenStream) -> TokenStream {
-    if let Some(from_ty) = &field.from_type {
+    if field.identifier {
+        quote! {
+            ::kdl_config::Value::from(::kdl_config::LenientIdentifier::new(#value_expr))
+        }
+    } else if let Some(from_ty) = &field.from_type {
         quote! { ::kdl_config::Value::from(<#from_ty>::from(#value_expr)) }
     } else {
         quote! { ::kdl_config::Value::from(#value_expr) }
@@ -61,6 +65,20 @@ pub fn generate_render_impl(
         None,
         FieldAccessor::for_self,
     );
+    let render_body = if struct_attrs.bare_identifiers {
+        quote! {
+            ::kdl_config::with_bare_identifiers(|| #render_body)
+        }
+    } else {
+        render_body
+    };
+    let render_node_body = if struct_attrs.bare_identifiers {
+        quote! {
+            ::kdl_config::with_bare_identifiers(|| { #render_node_body })
+        }
+    } else {
+        render_node_body
+    };
 
     quote! {
         impl ::kdl_config::KdlRender for #struct_name {
@@ -89,6 +107,25 @@ pub(crate) fn render_body_with_accessor(
     let modifier_expr = modifier_expr.unwrap_or_else(|| modifier_expr_for(fields, accessor));
     let field_order = runtime_field_order(struct_attrs.field_order);
     let finish_children = finish_rendered_children(struct_attrs.field_order);
+    let rest_attrs = fields.iter().filter(|field| field.rest_attrs).map(|field| {
+        let reference = accessor(field).reference;
+        quote! {
+            for (key, value) in #reference {
+                renderer.extra_keyed(key, value);
+            }
+        }
+    });
+    let rest_children = fields
+        .iter()
+        .filter(|field| field.rest_children)
+        .map(|field| {
+            let reference = accessor(field).reference;
+            quote! {
+                for child in #reference {
+                    renderer.child(::kdl_config::render_captured_node(child));
+                }
+            }
+        });
 
     quote! {
         {
@@ -100,8 +137,10 @@ pub(crate) fn render_body_with_accessor(
             let mut idx: usize = 0;
 
             #ordered_render
+            #(#rest_attrs)*
 
             #finish_children
+            #(#rest_children)*
 
             renderer.render()
         }
@@ -115,6 +154,21 @@ pub(crate) fn render_node_body_with_accessor(
     modifier_expr: Option<TokenStream>,
     accessor: fn(&FieldInfo) -> FieldAccessor,
 ) -> TokenStream {
+    if fields
+        .iter()
+        .any(|field| field.rest_attrs || field.rest_children)
+    {
+        let rendered =
+            render_body_with_accessor(struct_attrs, fields, name_expr, modifier_expr, accessor);
+        return quote! {
+            let rendered = #rendered;
+            let mut node = ::kdl_config::parse_node(&rendered)
+                .expect("KdlNode derive rendered invalid KDL");
+            node.set_field_order(::kdl_config::FieldOrder::Declaration);
+            node
+        };
+    }
+
     let ordered_render = render_fields_in_order_node(struct_attrs, fields, accessor);
     let modifier_expr = modifier_expr.unwrap_or_else(|| modifier_expr_for(fields, accessor));
     let field_order = runtime_field_order(struct_attrs.field_order);
@@ -242,7 +296,7 @@ fn render_fields_in_order(
     let mut items = Vec::new();
 
     for field in fields {
-        if field.is_modifier || field.is_skipped {
+        if field.is_modifier || field.is_skipped || field.rest_attrs || field.rest_children {
             continue;
         }
 
@@ -261,7 +315,7 @@ fn render_fields_in_order_node(
     let mut items = Vec::new();
 
     for field in fields {
-        if field.is_modifier || field.is_skipped {
+        if field.is_modifier || field.is_skipped || field.rest_attrs || field.rest_children {
             continue;
         }
 
@@ -731,7 +785,11 @@ fn render_value_fields(
         let bool_mode_tokens = bool_mode_tokens(bool_mode);
 
         let render_body = if field.is_vec || field.is_option_vec {
-            let map_fn = if let Some(from_ty) = &field.from_type {
+            let map_fn = if field.identifier {
+                quote! {
+                    |v| ::kdl_config::Value::from(::kdl_config::LenientIdentifier::new(v))
+                }
+            } else if let Some(from_ty) = &field.from_type {
                 quote! { |v| ::kdl_config::Value::from(<#from_ty>::from(v)) }
             } else {
                 quote! { ::kdl_config::Value::from }
@@ -1500,7 +1558,11 @@ fn render_value_fields_node(
         let bool_mode_tokens = bool_mode_tokens(bool_mode);
 
         let render_body = if field.is_vec || field.is_option_vec {
-            let map_fn = if let Some(from_ty) = &field.from_type {
+            let map_fn = if field.identifier {
+                quote! {
+                    |v| ::kdl_config::Value::from(::kdl_config::LenientIdentifier::new(v))
+                }
+            } else if let Some(from_ty) = &field.from_type {
                 quote! { |v| ::kdl_config::Value::from(<#from_ty>::from(v)) }
             } else {
                 quote! { ::kdl_config::Value::from }

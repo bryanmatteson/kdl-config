@@ -1,0 +1,5 @@
+error: KdlNode supports at most one #[kdl(rest_attrs)] field
+ --> tests/ui/rest_capture_duplicate.rs:7:8
+  |
+7 | struct Config {
+  |        ^^^^^^

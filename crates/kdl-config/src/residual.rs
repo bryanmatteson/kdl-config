@@ -1,0 +1,166 @@
+use std::collections::BTreeMap;
+
+use kdl::KdlNode;
+
+use crate::helpers::Claims;
+use crate::{Value, value_to_kdl_entry};
+
+/// Capture keyed attributes that no modeled field claimed.
+#[doc(hidden)]
+pub fn capture_rest_attrs(node: &KdlNode, claims: &mut Claims) -> BTreeMap<String, Value> {
+    let mut grouped: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+
+    for entry in node.entries() {
+        let Some(name) = entry.name() else {
+            continue;
+        };
+        let key = name.value();
+        if claims.is_attr_claimed(key) {
+            continue;
+        }
+        grouped
+            .entry(key.to_string())
+            .or_default()
+            .push(Value::from(entry.value()));
+    }
+
+    let mut captured = BTreeMap::new();
+    for (key, mut values) in grouped {
+        claims.claim_attr(&key);
+        let value = if values.len() == 1 {
+            values.pop().expect("single captured value")
+        } else {
+            Value::Array(values)
+        };
+        captured.insert(key, value);
+    }
+    captured
+}
+
+/// Capture child nodes that no modeled field claimed.
+#[doc(hidden)]
+pub fn capture_rest_children(node: &KdlNode, claims: &mut Claims) -> Vec<KdlNode> {
+    let mut captured = Vec::new();
+    for (index, child) in node.iter_children().enumerate() {
+        if claims.is_child_claimed(index) {
+            continue;
+        }
+        claims.claim_child(index);
+        captured.push(child.clone());
+    }
+    captured
+}
+
+/// Render a captured node as a canonical embeddable subtree.
+///
+/// Formatting is normalized on a clone. The stored node remains untouched for
+/// round-trip updates.
+#[doc(hidden)]
+pub fn render_captured_node(node: &KdlNode) -> String {
+    let mut node = node.clone();
+    node.autoformat();
+    if let Some(format) = node.format_mut() {
+        format.leading.clear();
+        format.before_terminator.clear();
+        format.terminator.clear();
+        format.trailing.clear();
+    }
+    node.to_string()
+}
+
+/// Update captured keyed attributes while leaving unchanged entries untouched.
+#[doc(hidden)]
+pub fn update_rest_attrs(
+    node: &mut KdlNode,
+    previous: &BTreeMap<String, Value>,
+    current: &BTreeMap<String, Value>,
+) {
+    for (key, previous_value) in previous {
+        if current.get(key) == Some(previous_value) {
+            continue;
+        }
+        crate::remove_attr_entries(node, key);
+    }
+
+    for (key, current_value) in current {
+        if previous.get(key) == Some(current_value) {
+            continue;
+        }
+        for value in value_atoms(current_value) {
+            let mut entry = value_to_kdl_entry(value);
+            entry.set_name(Some(key.clone()));
+            node.entries_mut().push(entry);
+        }
+    }
+}
+
+/// Update captured children by their original source-order slots.
+///
+/// Nodes that are unchanged remain in the parent AST, preserving their exact
+/// formatting. Changed nodes replace only their corresponding captured slot.
+#[doc(hidden)]
+pub fn update_rest_children(node: &mut KdlNode, previous: &[KdlNode], current: &[KdlNode]) {
+    let Some(children) = node.children_mut() else {
+        if !current.is_empty() {
+            let children = node.ensure_children();
+            children.nodes_mut().extend(current.iter().cloned());
+        }
+        return;
+    };
+
+    let mut used = vec![false; children.nodes().len()];
+    let mut previous_indices = Vec::with_capacity(previous.len());
+    for previous_node in previous {
+        let found = children
+            .nodes()
+            .iter()
+            .enumerate()
+            .find(|(index, child)| !used[*index] && nodes_semantically_equal(child, previous_node))
+            .map(|(index, _)| index);
+        if let Some(index) = found {
+            used[index] = true;
+        }
+        previous_indices.push(found);
+    }
+
+    let shared = previous.len().min(current.len());
+    for index in 0..shared {
+        if nodes_semantically_equal(&previous[index], &current[index]) {
+            continue;
+        }
+        if let Some(child_index) = previous_indices[index] {
+            children.nodes_mut()[child_index] = current[index].clone();
+        } else {
+            children.nodes_mut().push(current[index].clone());
+        }
+    }
+
+    let mut removed: Vec<usize> = previous_indices[shared..]
+        .iter()
+        .flatten()
+        .copied()
+        .collect();
+    removed.sort_unstable_by(|a, b| b.cmp(a));
+    for index in removed {
+        children.nodes_mut().remove(index);
+    }
+
+    children
+        .nodes_mut()
+        .extend(current[shared..].iter().cloned());
+}
+
+fn value_atoms(value: &Value) -> Vec<&Value> {
+    match value {
+        Value::Array(values) => values.iter().flat_map(value_atoms).collect(),
+        value => vec![value],
+    }
+}
+
+fn nodes_semantically_equal(left: &KdlNode, right: &KdlNode) -> bool {
+    let mut left = left.clone();
+    let mut right = right.clone();
+    left.clear_format_recursive();
+    right.clear_format_recursive();
+    left == right
+}

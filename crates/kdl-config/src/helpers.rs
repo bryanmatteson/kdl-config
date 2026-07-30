@@ -85,6 +85,14 @@ impl Claims {
         self.children[index] = true;
     }
 
+    pub fn is_attr_claimed(&self, key: &str) -> bool {
+        self.attrs.contains(key)
+    }
+
+    pub fn is_child_claimed(&self, index: usize) -> bool {
+        self.children.get(index).copied().unwrap_or(false)
+    }
+
     pub fn check_unknowns(
         &self,
         node: &KdlNode,

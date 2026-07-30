@@ -292,6 +292,49 @@ Advice:
 - Use `"lexicographical"` only when a fully name-sorted surface is the design goal.
 - Do not rely on `sort` to stabilize round-trip edits; authored order is preserved there.
 
+### `bare_identifiers` — Recursive Bare String Syntax
+
+Set this on a root configuration type when every bare-legal plain string should
+use identifier syntax:
+
+```rust
+#[derive(KdlNode)]
+#[kdl(node = "config", bare_identifiers)]
+struct Config {
+    #[kdl(attr)]
+    kind: String,
+
+    #[kdl(child)]
+    input: Input,
+}
+```
+
+The policy follows nested derived values during canonical rendering and
+round-trip updates. Values such as `string` render bare. Values such as
+`list(string)`, paths, and strings containing spaces remain quoted.
+
+This policy cannot infer meaning from a `String`: one-word prose also becomes
+bare. For selected plain string fields, use `#[kdl(identifier)]`:
+
+```rust
+#[derive(KdlNode)]
+#[kdl(node = "input")]
+struct Input {
+    #[kdl(attr, name = "type", identifier)]
+    ty: String,
+
+    #[kdl(attr)]
+    description: String,
+}
+```
+
+The field tag accepts quoted or bare input and prefers bare output when legal.
+It supports `String`, `Option<String>`, `Vec<String>`, and
+`Option<Vec<String>>`; each vector item is considered independently. Use
+`Identifier` when invalid bare syntax should be rejected, or
+`LenientIdentifier` when the identifier-like behavior belongs in the Rust
+type itself.
+
 ### `deny_unknown`
 
 Reject unknown attrs or child nodes.
@@ -503,6 +546,42 @@ name and does not apply the payload's standalone name constraint.
 Derived node and choice types report their accepted names automatically. A
 manual `KdlDecode` implementation used with `children_any` can override
 `KdlDecode::accepts_node_name` to provide the same selective ownership.
+
+### `rest_attrs` / `rest_children` — Residual KDL
+
+Use these together when the known part of a node should remain typed while
+future KDL remains lossless:
+
+```rust
+use std::collections::BTreeMap;
+use kdl_config::{KdlNode, Value};
+
+#[derive(KdlNode)]
+#[kdl(node = "lifecycle", deny_unknown)]
+struct Lifecycle {
+    #[kdl(attr)]
+    prevent_destroy: bool,
+
+    #[kdl(rest_attrs)]
+    extra: BTreeMap<String, Value>,
+
+    #[kdl(rest_children)]
+    extra_blocks: Vec<KdlNode>,
+}
+```
+
+All modeled fields parse first. The residual fields receive only unclaimed
+keyed attributes and child nodes. This lets `deny_unknown` continue catching
+unknown positional arguments without rejecting retained future additions.
+
+Use the exact field types shown above. Each residual attribute may appear once
+on a named struct and does not take placement, naming, conversion, default, or
+serialization options. Canonical rendering places residual attrs after
+modeled attrs in key order and residual children after modeled children in
+stored order. Round-trip updates preserve unchanged residual source syntax.
+
+Generated schemas set the node-wide `deny_unknown` value to `false` when a
+residual field is present. Runtime decoding remains surface-specific.
 
 ### `flag` / `flag = "token"` / `neg_flag = "token"`
 

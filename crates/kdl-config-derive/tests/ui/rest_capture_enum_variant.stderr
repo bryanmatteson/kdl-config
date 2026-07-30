@@ -1,0 +1,8 @@
+error: rest_attrs and rest_children are supported on structs, not enum variants
+  --> tests/ui/rest_capture_enum_variant.rs:8:5
+   |
+ 8 | /     Entry {
+ 9 | |         #[kdl(rest_attrs)]
+10 | |         extra: BTreeMap<String, Value>,
+11 | |     },
+   | |_____^

@@ -73,6 +73,8 @@ pub struct StructAttrs {
     pub deny_unknown: Option<bool>,
     /// Whether typed entry points should expand fragment directives before decoding.
     pub fragments: Option<bool>,
+    /// Prefer bare syntax for legal string values during recursive rendering.
+    pub bare_identifiers: bool,
     /// Schema overrides.
     pub schema: StructSchemaOverride,
     /// Validation rules parsed from `#[kdl(validate(...))]` or `#[kdl(validate = "...")]`.

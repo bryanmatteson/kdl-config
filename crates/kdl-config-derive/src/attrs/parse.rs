@@ -242,6 +242,14 @@ fn parse_struct_meta(
                 true
             });
         }
+        Some("bare_identifiers") => {
+            result.bare_identifiers = if meta.input.peek(syn::Token![=]) {
+                let lit: syn::LitBool = meta.value()?.parse()?;
+                lit.value()
+            } else {
+                true
+            };
+        }
         Some("validate") => {
             if meta.input.peek(syn::Token![=]) {
                 let value: Expr = meta.value()?.parse()?;
@@ -521,6 +529,9 @@ fn parse_field_meta(meta: &syn::meta::ParseNestedMeta, raw: &mut RawFieldAttrs) 
         Some("children_any") | Some("choice") => raw.children_any = true,
         Some("registry") => raw.registry = true,
         Some("modifier") => raw.modifier = true,
+        Some("rest_attrs") => raw.rest_attrs = true,
+        Some("rest_children") => raw.rest_children = true,
+        Some("identifier") => raw.identifier = true,
 
         // Configuration
         Some("name") | Some("rename") => {

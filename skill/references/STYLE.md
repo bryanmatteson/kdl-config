@@ -201,6 +201,11 @@ When the Rust declaration order is the language order, set
 default `"canonical"` only when sorted attrs/children are already part of the
 contract. Round-trip updates preserve source order regardless of `sort`.
 
+When a typed node retains future KDL through `rest_attrs` or `rest_children`,
+keep residuals after the modeled surface. Captured attrs are key-sorted;
+captured children retain source order. This keeps canonical output stable
+without disturbing authored residual syntax during round-trip updates.
+
 ### 13. Use names for declarations and values for taxonomy
 
 Use declarations for reusable behavior and reusable config objects.
@@ -212,6 +217,16 @@ that should always render bare (`mode=hybrid`, not `mode="hybrid"`). The derive
 recognizes it as scalar-like. Use `LenientIdentifier` when bare syntax is
 preferred but values such as `list(string)` or `./modules/networking` must
 remain valid. Use plain `String` when quoting is intentional.
+
+Use `#[kdl(identifier)]` when the Rust field should remain a plain `String`,
+but that one KDL field should prefer bare syntax. It keeps neighboring prose
+quoted and falls back to quotes for values that are not legal bare
+identifiers.
+
+Use root-level `#[kdl(bare_identifiers)]` only when bare syntax is the policy
+for every bare-legal plain string in the configuration tree. It is concise and
+recursive, but it intentionally cannot distinguish one-word prose from domain
+identifiers.
 
 ### 14. Keep the file layered
 

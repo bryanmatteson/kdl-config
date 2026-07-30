@@ -4,6 +4,26 @@ use syn::{Type, TypePath};
 
 use super::types::ChildrenMapKind;
 
+/// Check the final path segment of a type.
+pub fn is_named_type(ty: &Type, name: &str) -> bool {
+    matches!(
+        ty,
+        Type::Path(TypePath { path, .. })
+            if path.segments.last().is_some_and(|segment| segment.ident == name)
+    )
+}
+
+/// Check for the exact residual keyed-attribute field shape.
+pub fn is_rest_attrs_type(ty: &Type) -> bool {
+    extract_btreemap_types(ty)
+        .is_some_and(|(key, value)| is_named_type(key, "String") && is_named_type(value, "Value"))
+}
+
+/// Check for the exact residual child-node field shape.
+pub fn is_rest_children_type(ty: &Type) -> bool {
+    is_vec_type(ty) && extract_inner_type(ty).is_some_and(|inner| is_named_type(inner, "KdlNode"))
+}
+
 /// Check if a type is `Option<T>`.
 pub fn is_option_type(ty: &Type) -> bool {
     match ty {
@@ -74,6 +94,27 @@ pub fn is_string_type(ty: &Type) -> bool {
             .unwrap_or(false),
         _ => false,
     }
+}
+
+/// Check for a field shape supported by `#[kdl(identifier)]`.
+pub fn is_identifier_field_type(ty: &Type) -> bool {
+    if is_named_type(ty, "String") {
+        return true;
+    }
+
+    if is_vec_type(ty) {
+        return extract_inner_type(ty).is_some_and(|inner| is_named_type(inner, "String"));
+    }
+
+    if is_option_type(ty)
+        && let Some(inner) = extract_inner_type(ty)
+    {
+        return is_named_type(inner, "String")
+            || (is_vec_type(inner)
+                && extract_inner_type(inner).is_some_and(|item| is_named_type(item, "String")));
+    }
+
+    false
 }
 
 /// Check if a type is one of the built-in identifier scalar newtypes.

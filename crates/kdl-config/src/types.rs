@@ -52,6 +52,18 @@ pub enum Value {
     Array(Vec<Value>),
 }
 
+impl From<&kdl::KdlValue> for Value {
+    fn from(value: &kdl::KdlValue) -> Self {
+        match value {
+            kdl::KdlValue::String(value) => Value::String(value.clone()),
+            kdl::KdlValue::Integer(value) => Value::Int(*value),
+            kdl::KdlValue::Float(value) => Value::Float(*value),
+            kdl::KdlValue::Bool(value) => Value::Bool(*value),
+            kdl::KdlValue::Null => Value::Null,
+        }
+    }
+}
+
 impl From<String> for Value {
     fn from(value: String) -> Self {
         Value::String(value)
@@ -239,6 +251,7 @@ pub struct Node {
     attr_reprs: HashMap<String, String>,
     children: Vec<Node>,
     field_order: FieldOrder,
+    bare_identifiers: bool,
 }
 
 impl Node {
@@ -249,6 +262,7 @@ impl Node {
     pub fn named(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
+            bare_identifiers: crate::render::bare_identifiers_enabled(),
             ..Default::default()
         }
     }
@@ -382,6 +396,10 @@ impl Node {
     /// Return the ordering policy used when this node is rendered.
     pub fn field_order(&self) -> FieldOrder {
         self.field_order
+    }
+
+    pub(crate) fn bare_identifiers(&self) -> bool {
+        self.bare_identifiers
     }
 
     pub fn name_repr(&self) -> Option<&str> {

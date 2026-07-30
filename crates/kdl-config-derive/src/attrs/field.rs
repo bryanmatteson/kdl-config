@@ -81,6 +81,8 @@ pub struct FieldAttrs {
     pub path: Option<FieldPath>,
     pub container: Option<String>,
     pub children_map: bool,
+    pub rest_attrs: bool,
+    pub rest_children: bool,
     pub flatten: bool,
     pub map_node: Option<String>,
     pub select: Option<SelectSpec>,
@@ -93,6 +95,7 @@ pub struct FieldAttrs {
     pub conflict: Option<ConflictPolicy>,
     pub render: Option<RenderPlacement>,
     pub scalar: bool,
+    pub identifier: bool,
     pub from: Option<syn::Type>,
     pub try_from: Option<syn::Type>,
     pub schema: FieldSchemaOverride,
@@ -158,6 +161,8 @@ pub struct RawFieldAttrs {
     pub path: Option<FieldPath>,
     pub container: Option<String>,
     pub children_map: bool,
+    pub rest_attrs: bool,
+    pub rest_children: bool,
     pub map_node: Option<String>,
     pub flatten: Option<bool>,
 
@@ -196,6 +201,7 @@ pub struct RawFieldAttrs {
     pub value_type: bool, // alias for scalar
     pub value_like: bool, // alias for scalar
     pub kdl_value: bool,  // alias for scalar
+    pub identifier: bool,
 
     // === Type conversion ===
     pub from: Option<String>,
@@ -482,6 +488,8 @@ impl RawFieldAttrs {
             path,
             container: self.container,
             children_map: self.children_map,
+            rest_attrs: self.rest_attrs,
+            rest_children: self.rest_children,
             flatten,
             map_node: self.map_node,
             select,
@@ -494,6 +502,7 @@ impl RawFieldAttrs {
             conflict: self.conflict,
             render: self.render,
             scalar,
+            identifier: self.identifier,
             from,
             try_from,
             schema: self.schema,

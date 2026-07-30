@@ -183,6 +183,12 @@ pub fn generate_enum_impl(input: &DeriveInput, data: &DataEnum) -> syn::Result<T
                 let mut skipped_infos = Vec::new();
                 for field in &fields.named {
                     if let Some(info) = FieldInfo::from_field(field, struct_attrs.rename_all)? {
+                        if info.rest_attrs || info.rest_children {
+                            return Err(syn::Error::new_spanned(
+                                variant,
+                                "rest_attrs and rest_children are supported on structs, not enum variants",
+                            ));
+                        }
                         if info.is_skipped {
                             skipped.push(info.ident.clone());
                             skipped_infos.push(info);
@@ -268,6 +274,30 @@ pub fn generate_enum_impl(input: &DeriveInput, data: &DataEnum) -> syn::Result<T
             )
         })
         .collect();
+    let render_match = quote! {
+        match self {
+            #(#render_arms)*
+        }
+    };
+    let render_match = if struct_attrs.bare_identifiers {
+        quote! {
+            ::kdl_config::with_bare_identifiers(|| { #render_match })
+        }
+    } else {
+        render_match
+    };
+    let update_match = quote! {
+        match self {
+            #(#update_arms)*
+        }
+    };
+    let update_match = if struct_attrs.bare_identifiers {
+        quote! {
+            ::kdl_config::with_bare_identifiers(|| { #update_match })
+        }
+    } else {
+        update_match
+    };
 
     Ok(quote! {
         #[automatically_derived]
@@ -315,9 +345,7 @@ pub fn generate_enum_impl(input: &DeriveInput, data: &DataEnum) -> syn::Result<T
 
         impl ::kdl_config::KdlRender for #enum_name {
             fn render<W: ::std::fmt::Write>(&self, w: &mut W, name: &str, indent: usize) -> ::std::fmt::Result {
-                let rendered = match self {
-                    #(#render_arms)*
-                };
+                let rendered = #render_match;
 
                 let mut iter = rendered.lines().peekable();
                 while let Some(line) = iter.next() {
@@ -341,9 +369,7 @@ pub fn generate_enum_impl(input: &DeriveInput, data: &DataEnum) -> syn::Result<T
             #[allow(clippy::result_large_err)]
             fn update(&self, node: &mut ::kdl_config::KdlNode, ctx: &::kdl_config::UpdateContext) -> ::core::result::Result<(), ::kdl_config::KdlConfigError> {
                 use ::kdl_config::KdlNodeExt as _;
-                match self {
-                    #(#update_arms)*
-                }
+                #update_match
                 Ok(())
             }
         }

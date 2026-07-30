@@ -150,8 +150,8 @@ fn tagged_child_roundtrip_update_keeps_canonical_parent_attrs() {
     let rendered = parsed.to_kdl().unwrap();
     let reparsed: SemanticConfig = parse_str(&rendered).unwrap();
     assert_eq!(reparsed, parsed.value().clone());
-    assert!(rendered.contains("provider=ollama"));
-    assert!(rendered.contains("model=nomic-embed-code-safe"));
+    assert!(rendered.contains("provider=\"ollama\""));
+    assert!(rendered.contains("model=\"nomic-embed-code-safe\""));
     assert!(rendered.contains("provider endpoint=\"http://localhost:2244\""));
     assert!(!rendered.contains("provider model="));
 }

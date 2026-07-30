@@ -1,0 +1,5 @@
+error: expected boolean literal
+ --> tests/ui/invalid_bare_identifiers.rs:4:26
+  |
+4 | #[kdl(bare_identifiers = "yes")]
+  |                          ^^^^^

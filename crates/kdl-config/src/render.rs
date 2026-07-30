@@ -1,7 +1,32 @@
 use std::fmt::Write;
+use std::{cell::Cell, thread_local};
 
 use crate::types::{FieldOrder, Modifier, Node, Value};
 use kdl::{KdlEntry, KdlIdentifier, KdlNode, KdlValue};
+
+thread_local! {
+    static BARE_IDENTIFIER_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+struct BareIdentifierGuard;
+
+impl Drop for BareIdentifierGuard {
+    fn drop(&mut self) {
+        BARE_IDENTIFIER_DEPTH.with(|depth| depth.set(depth.get() - 1));
+    }
+}
+
+/// Run a render or update with recursive bare-identifier syntax enabled.
+#[doc(hidden)]
+pub fn with_bare_identifiers<T>(operation: impl FnOnce() -> T) -> T {
+    BARE_IDENTIFIER_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    let _guard = BareIdentifierGuard;
+    operation()
+}
+
+pub(crate) fn bare_identifiers_enabled() -> bool {
+    BARE_IDENTIFIER_DEPTH.with(|depth| depth.get() > 0)
+}
 
 pub fn escape_string(s: &str) -> String {
     let mut result = String::with_capacity(s.len() + 2);
@@ -177,7 +202,11 @@ fn render_float(f: f64) -> String {
 }
 
 fn render_string_atom(value: &str) -> String {
-    escape_string(value)
+    if bare_identifiers_enabled() && is_valid_identifier(value) {
+        value.to_string()
+    } else {
+        escape_string(value)
+    }
 }
 
 pub fn render_value(value: &Value) -> String {
@@ -229,18 +258,26 @@ pub fn value_to_kdl_entry(value: &Value) -> KdlEntry {
 }
 
 pub(crate) fn apply_value_repr(entry: &mut KdlEntry, value: &Value) {
-    let bare = match value {
-        Value::Identifier(identifier) => Some(identifier.as_str()),
-        Value::LenientIdentifier(identifier) if identifier.is_bare() => Some(identifier.as_str()),
+    let preferred = match value {
+        Value::String(value) if bare_identifiers_enabled() && is_valid_identifier(value) => {
+            Some(value.clone())
+        }
+        Value::String(value) => Some(escape_string(value)),
+        Value::Path(value) => Some(escape_string(&value.to_string_lossy())),
+        Value::Identifier(identifier) => Some(identifier.as_str().to_string()),
+        Value::LenientIdentifier(identifier) if identifier.is_bare() => {
+            Some(identifier.as_str().to_string())
+        }
+        Value::LenientIdentifier(identifier) => Some(escape_string(identifier.as_str())),
         _ => None,
     };
 
-    if let Some(bare) = bare {
+    if let Some(preferred) = preferred {
         if let Some(format) = entry.format_mut() {
-            format.value_repr = bare.to_string();
+            format.value_repr = preferred;
         } else {
             entry.set_format(kdl::KdlEntryFormat {
-                value_repr: bare.to_string(),
+                value_repr: preferred,
                 leading: " ".to_string(),
                 ..Default::default()
             });
@@ -275,6 +312,7 @@ pub struct NodeRenderer {
     positional: Vec<(usize, String)>,
     flags: Vec<String>,
     keyed_tokens: Vec<(String, String)>,
+    extra_keyed_tokens: Vec<(String, String)>,
     children: Vec<String>,
 }
 
@@ -359,6 +397,18 @@ impl NodeRenderer {
         self
     }
 
+    /// Add a residual keyed attribute after all modeled attributes.
+    #[doc(hidden)]
+    pub fn extra_keyed(&mut self, key: impl Into<String>, value: &Value) -> &mut Self {
+        let key = key.into();
+        let rendered_key = render_key(&key);
+        for rendered_value in render_value_tokens(value) {
+            self.extra_keyed_tokens
+                .push((key.clone(), format!("{rendered_key}={rendered_value}")));
+        }
+        self
+    }
+
     pub fn child(&mut self, rendered: impl Into<String>) -> &mut Self {
         self.children.push(rendered.into());
         self
@@ -394,6 +444,13 @@ impl NodeRenderer {
             keyed_tokens.sort_by(|(a, _), (b, _)| a.cmp(b));
         }
         for (_, token) in &keyed_tokens {
+            result.push(' ');
+            result.push_str(token);
+        }
+
+        let mut extra_keyed_tokens = self.extra_keyed_tokens.clone();
+        extra_keyed_tokens.sort_by(|(a, _), (b, _)| a.cmp(b));
+        for (_, token) in &extra_keyed_tokens {
             result.push(' ');
             result.push_str(token);
         }
@@ -513,6 +570,10 @@ pub fn render_node(node: &Node) -> String {
 }
 
 pub fn render_node_with_config(node: &Node, config: &crate::ParseConfig) -> String {
+    if node.bare_identifiers() && !bare_identifiers_enabled() {
+        return with_bare_identifiers(|| render_node_with_config(node, config));
+    }
+
     let mut renderer = NodeRenderer::new(node.name.clone(), node.modifier);
     renderer.with_field_order(node.field_order());
     let legacy_reserved = legacy_fragment_keywords_active(config)

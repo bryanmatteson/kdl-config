@@ -38,6 +38,7 @@ pub mod node_path;
 pub mod parse;
 mod primitive_decode;
 pub mod render;
+mod residual;
 pub mod resolve;
 pub mod round_trip;
 pub mod schema;
@@ -81,7 +82,11 @@ pub use render::{
     render_node_name_with_repr_and_config, render_node_with_config, render_value,
     render_value_node, render_value_node_scalar, render_value_with_repr, replace_node_name,
     set_kdl_node_name, set_kdl_node_name_with_config, value_node, value_to_kdl, value_to_kdl_entry,
-    value_to_kdl_values, write_indent,
+    value_to_kdl_values, with_bare_identifiers, write_indent,
+};
+pub use residual::{
+    capture_rest_attrs, capture_rest_children, render_captured_node, update_rest_attrs,
+    update_rest_children,
 };
 pub use resolve::{decode_at, decode_at_with_config, node_at};
 pub use round_trip::{

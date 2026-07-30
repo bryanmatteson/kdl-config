@@ -1,5 +1,5 @@
 use proc_macro2::TokenStream;
-use quote::quote;
+use quote::{format_ident, quote};
 
 use crate::attrs::{
     BoolMode, CollectionMode, DefaultPlacement, FieldInfo, FieldKind, FlagStyle, RenderPlacement,
@@ -9,7 +9,11 @@ use crate::render_gen::FieldAccessor;
 
 /// Generate a `Value::from(...)` expression, optionally converting through an intermediate type.
 fn value_from_expr(field: &FieldInfo, value_expr: TokenStream) -> TokenStream {
-    if let Some(from_ty) = &field.from_type {
+    if field.identifier {
+        quote! {
+            ::kdl_config::Value::from(::kdl_config::LenientIdentifier::new(#value_expr))
+        }
+    } else if let Some(from_ty) = &field.from_type {
         quote! { ::kdl_config::Value::from(<#from_ty>::from(#value_expr)) }
     } else {
         quote! { ::kdl_config::Value::from(#value_expr) }
@@ -28,7 +32,10 @@ pub fn generate_update_impl(
 
     let mut update_fields_non_bool = Vec::new();
     let mut update_fields_bool = Vec::new();
-    for field in fields.iter().filter(|field| !field.is_skipped) {
+    for field in fields
+        .iter()
+        .filter(|field| !field.is_skipped && !field.rest_attrs && !field.rest_children)
+    {
         let tokens = generate_field_update(field, struct_name, struct_attrs, accessor);
         if field.is_bool {
             update_fields_bool.push(tokens);
@@ -54,21 +61,69 @@ pub fn generate_update_impl(
     });
 
     let prelude = prelude.unwrap_or_else(|| quote! {});
+    let residual_fields: Vec<&FieldInfo> = fields
+        .iter()
+        .filter(|field| field.rest_attrs || field.rest_children)
+        .collect();
+    let residual_snapshot = if residual_fields.is_empty() {
+        quote! {}
+    } else {
+        let snapshots = residual_fields.iter().map(|field| {
+            let ident = &field.ident;
+            let previous_ident = format_ident!("__kdl_previous_{}", ident);
+            quote! {
+                let #previous_ident = __kdl_previous.#ident.clone();
+            }
+        });
+        quote! {
+            let __kdl_decode_ctx =
+                ::kdl_config::DecodeContext::new(ctx.config, None).with_any_name();
+            let __kdl_previous =
+                <Self as ::kdl_config::KdlDecode>::decode(node, &__kdl_decode_ctx)?;
+            #(#snapshots)*
+        }
+    };
+    let residual_updates = residual_fields.iter().map(|field| {
+        let ident = &field.ident;
+        let previous_ident = format_ident!("__kdl_previous_{}", ident);
+        let reference = accessor(field).reference;
+        if field.rest_attrs {
+            quote! {
+                ::kdl_config::update_rest_attrs(node, &#previous_ident, #reference);
+            }
+        } else {
+            quote! {
+                ::kdl_config::update_rest_children(node, &#previous_ident, #reference);
+            }
+        }
+    });
+    let update_body = quote! {
+        use ::kdl_config::KdlNodeExt as _;
+        let struct_overrides = #struct_overrides;
+        let struct_config = ::kdl_config::resolve_struct(ctx.config, struct_overrides);
+        #prelude
+        #residual_snapshot
+        #(#remove_absent_positionals)*
+        #(#update_fields_non_bool)*
+        #(#update_fields_bool)*
+        #(#residual_updates)*
+        let _ = #struct_name_str;
+        Ok(())
+    };
+    let update_body = if struct_attrs.bare_identifiers {
+        quote! {
+            ::kdl_config::with_bare_identifiers(|| { #update_body })
+        }
+    } else {
+        update_body
+    };
 
     quote! {
         #[automatically_derived]
         impl ::kdl_config::KdlUpdate for #struct_name {
             #[allow(clippy::result_large_err)]
             fn update(&self, node: &mut ::kdl_config::KdlNode, ctx: &::kdl_config::UpdateContext) -> ::core::result::Result<(), ::kdl_config::KdlConfigError> {
-                use ::kdl_config::KdlNodeExt as _;
-                let struct_overrides = #struct_overrides;
-                let struct_config = ::kdl_config::resolve_struct(ctx.config, struct_overrides);
-                #prelude
-                #(#remove_absent_positionals)*
-                #(#update_fields_non_bool)*
-                #(#update_fields_bool)*
-                let _ = #struct_name_str;
-                Ok(())
+                #update_body
             }
         }
     }
@@ -80,6 +135,9 @@ pub(crate) fn generate_field_update(
     struct_attrs: &StructAttrs,
     accessor: fn(&FieldInfo) -> FieldAccessor,
 ) -> TokenStream {
+    if field.rest_attrs || field.rest_children {
+        return quote! {};
+    }
     let access = accessor(field);
     let field_name = field.ident.to_string();
     let kdl_key = field.kdl_key.clone();
@@ -562,6 +620,11 @@ fn generate_update_value(field: &FieldInfo, access: &FieldAccessor) -> TokenStre
             }
         } else {
             quote! {
+                if (#reference).is_empty() {
+                    if let Some(children) = node.children_mut() {
+                        children.nodes_mut().retain(|child| child.base_name() != #kdl_key);
+                    }
+                } else {
                 let mut target_child: ::core::option::Option<&mut ::kdl_config::KdlNode> = None;
                 if let Some(children) = node.children_mut() {
                     for child in children.nodes_mut().iter_mut() {
@@ -585,6 +648,7 @@ fn generate_update_value(field: &FieldInfo, access: &FieldAccessor) -> TokenStre
                         let __kdl_value = #val_expr_elem;
                         child.entries_mut().push(::kdl_config::value_to_kdl_entry(&__kdl_value));
                     }
+                }
                 }
             }
         }

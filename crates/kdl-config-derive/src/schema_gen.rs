@@ -18,11 +18,17 @@ pub fn generate_schema_impl(input: &DeriveInput) -> syn::Result<TokenStream> {
     match &input.data {
         syn::Data::Struct(data) => {
             let mut field_infos = Vec::new();
+            let mut captures_residuals = false;
             match &data.fields {
                 syn::Fields::Named(named) => {
                     for field in &named.named {
                         if let Some(info) = FieldInfo::from_field(field, struct_attrs.rename_all)? {
-                            if info.is_skipped || info.schema.skip {
+                            captures_residuals |= info.rest_attrs || info.rest_children;
+                            if info.is_skipped
+                                || info.schema.skip
+                                || info.rest_attrs
+                                || info.rest_children
+                            {
                                 continue;
                             }
                             field_infos.push(info);
@@ -42,7 +48,12 @@ pub fn generate_schema_impl(input: &DeriveInput) -> syn::Result<TokenStream> {
                 syn::Fields::Unit => {}
             }
 
-            let schema_builder = generate_schema_builder(struct_name, &field_infos, &struct_attrs);
+            let schema_builder = generate_schema_builder(
+                struct_name,
+                &field_infos,
+                &struct_attrs,
+                captures_residuals,
+            );
 
             Ok(quote! {
                 impl ::kdl_config::schema::KdlSchema for #struct_name {
@@ -995,6 +1006,7 @@ fn generate_schema_builder(
     struct_name: &syn::Ident,
     fields: &[FieldInfo],
     struct_attrs: &crate::attrs::StructAttrs,
+    captures_residuals: bool,
 ) -> TokenStream {
     let name_str = struct_name.to_string();
     let parts = collect_schema_parts(fields, struct_attrs);
@@ -1013,13 +1025,17 @@ fn generate_schema_builder(
     let schema_body = render_schema_parts(&parts);
     let register_calls = parts.register_calls;
 
-    let deny_unknown = match struct_attrs
-        .schema
-        .resolved_deny_unknown()
-        .or(struct_attrs.deny_unknown)
-    {
-        Some(val) => quote! { Some(#val) },
-        None => quote! { Some(false) },
+    let deny_unknown = if captures_residuals {
+        quote! { Some(false) }
+    } else {
+        match struct_attrs
+            .schema
+            .resolved_deny_unknown()
+            .or(struct_attrs.deny_unknown)
+        {
+            Some(val) => quote! { Some(#val) },
+            None => quote! { Some(false) },
+        }
     };
 
     let schema_description = schema_desc_expr(struct_attrs.schema.resolved_description());
@@ -1354,6 +1370,12 @@ fn generate_schema_enum_impl(
                 let mut field_infos = Vec::new();
                 for field in &fields.named {
                     if let Some(info) = FieldInfo::from_field(field, struct_attrs.rename_all)? {
+                        if info.rest_attrs || info.rest_children {
+                            return Err(syn::Error::new_spanned(
+                                variant,
+                                "rest_attrs and rest_children are supported on structs, not enum variants",
+                            ));
+                        }
                         if info.is_skipped || info.schema.skip {
                             continue;
                         }

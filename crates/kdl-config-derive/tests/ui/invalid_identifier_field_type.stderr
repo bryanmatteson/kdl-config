@@ -1,0 +1,5 @@
+error: identifier requires String, Option<String>, Vec<String>, or Option<Vec<String>>
+ --> tests/ui/invalid_identifier_field_type.rs:6:6
+  |
+6 |     #[kdl(attr, identifier)]
+  |      ^^^^^^^^^^^^^^^^^^^^^^^

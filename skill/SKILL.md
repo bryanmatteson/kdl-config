@@ -19,7 +19,7 @@ Use it to:
 - produce correct and idiomatic KDL from Rust derives,
 - explain why a field belongs in attributes, positional args, value children, or child nodes,
 - reason about booleans, conflicts, defaults, registries, selectors, fragments, rendering, and validation,
-- choose built-in newtypes (`Identifier`, `LenientIdentifier`, `Duration`, `Weight`, `PositiveCount`) and field ordering (`sort`),
+- choose built-in newtypes (`Identifier`, `LenientIdentifier`, `Duration`, `Weight`, `PositiveCount`), field-level identifier rendering, and field ordering (`sort`),
 - use `from` / `try_from` correctly for domain types,
 - keep authored KDL canonical, stable, and readable.
 
@@ -88,6 +88,7 @@ Think in two layers:
    - defaults / requiredness
    - bool / flag style / conflict overrides
    - render override
+   - `identifier` for selected plain string fields that prefer bare syntax
    - conversion (`from`, `try_from`, `scalar`)
    - built-in newtypes (`Identifier`, `LenientIdentifier`, `Weight`, …)
    - validation
@@ -162,6 +163,8 @@ Field placement determines where a value comes from and where it should usually 
 - `children_map` → map collected from child nodes
 - `flatten` → nested fields appear on parent
 - `modifier` → capture `+`, `-`, `!`, `~`
+- `rest_attrs` → unclaimed keyed attrs as `BTreeMap<String, Value>`
+- `rest_children` → unclaimed child nodes as `Vec<KdlNode>`
 
 When no explicit placement is given, use the container default placement. If that default is `exhaustive`, the crate may accept multiple shapes; still present one canonical authored shape.
 
@@ -441,6 +444,39 @@ Use:
 Round-trip updates preserve authored source order regardless of `sort`.
 `KdlEncode` follows the same ordering as `KdlRender`.
 
+### `bare_identifiers`
+
+Prefer bare syntax recursively for every plain `String` that is a legal KDL
+identifier. Set it once on the root configuration type:
+
+```rust
+#[derive(KdlNode)]
+#[kdl(node = "config", bare_identifiers)]
+struct Config {
+    // ...
+}
+```
+
+Non-bare values remain quoted. This is a rendering policy, not a semantic type
+distinction, so one-word prose also renders bare. Use `#[kdl(identifier)]` on
+selected plain `String` fields when prose must stay quoted:
+
+```rust
+#[derive(KdlNode)]
+#[kdl(node = "input")]
+struct Input {
+    #[kdl(attr, name = "type", identifier)]
+    ty: String,
+
+    #[kdl(attr)]
+    description: String,
+}
+```
+
+The field tag also supports `Option<String>`, `Vec<String>`, and
+`Option<Vec<String>>`. Use `Identifier` when invalid bare syntax should be
+rejected, or `LenientIdentifier` when the behavior belongs in the Rust type.
+
 ### `deny_unknown`
 
 Use on strict, user-authored config surfaces where typos should be caught early.
@@ -520,6 +556,32 @@ Use for repeated structured entries with the same node name.
 Use for heterogeneous entries selected by node name. The field claims only
 names accepted by its choice type, leaving unrelated children available to
 other fields on the parent.
+
+#### `rest_attrs` / `rest_children`
+
+Use residual capture when a typed surface must retain KDL introduced by a
+newer producer:
+
+```rust
+#[kdl(rest_attrs)]
+extra: BTreeMap<String, Value>,
+
+#[kdl(rest_children)]
+extra_blocks: Vec<KdlNode>,
+```
+
+Modeled fields claim their input first. `rest_attrs` then captures unclaimed
+keyed attributes, and `rest_children` captures unclaimed child nodes.
+`deny_unknown` still rejects unclaimed positional arguments.
+
+Use each attribute at most once on a named struct. The types are exact:
+`BTreeMap<String, Value>` and `Vec<KdlNode>`. Canonical output places captured
+attrs after modeled attrs in key order, then captured children after modeled
+children in their stored order. Round-trip updates preserve unchanged
+residual entries in the original AST.
+
+Generated schemas set their node-wide `deny_unknown` value to `false` when a
+residual field is present. Runtime decoding remains surface-specific.
 
 #### `registry`
 
@@ -984,8 +1046,8 @@ guidance:
    shape is available.
 10. Relying on exhaustive placement without defining and documenting one
     canonical rendered form.
-11. Hand-rolling identifier wrappers instead of `Identifier` or
-    `LenientIdentifier`.
+11. Hand-rolling identifier wrappers when `#[kdl(identifier)]`, `Identifier`,
+    or `LenientIdentifier` already expresses the intended boundary.
 12. Expecting `sort` to rewrite round-trip source order.
 13. Mixing widths in cross-field numeric comparisons (`i64` vs `u16`).
 
