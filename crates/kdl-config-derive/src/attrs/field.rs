@@ -101,6 +101,8 @@ pub struct FieldAttrs {
     pub schema: FieldSchemaOverride,
     /// `#[kdl(partial = "whole"|"leaf")]`: controls auto-partial recursion.
     pub partial: Option<String>,
+    /// `#[kdl(partial_key)]`: stable identity for a generated partial child.
+    pub partial_key: bool,
     /// `#[kdl(merge = "...")]` policy (consumed by KdlMerge/KdlPartial; ignored by `Kdl`).
     pub merge: Option<String>,
 }
@@ -215,6 +217,7 @@ pub struct RawFieldAttrs {
 
     // === Merge / partial (consumed by KdlMerge / KdlPartial derives) ===
     pub partial: Option<String>,
+    pub partial_key: bool,
     pub merge: Option<String>,
 }
 
@@ -507,6 +510,7 @@ impl RawFieldAttrs {
             try_from,
             schema: self.schema,
             partial: self.partial,
+            partial_key: self.partial_key,
             merge: self.merge,
         })
     }

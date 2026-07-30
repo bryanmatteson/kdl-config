@@ -1,5 +1,7 @@
 use kdl_config::merge::PartialConfig;
-use kdl_config::{Kdl, KdlMerge, KdlPartial};
+use kdl_config::{
+    Duration, Identifier, Kdl, KdlMerge, KdlPartial, LenientIdentifier, PositiveCount, Weight,
+};
 
 #[derive(Clone, Default, Debug, PartialEq, Kdl, KdlMerge, KdlPartial)]
 struct Agentic {
@@ -176,4 +178,138 @@ fn absent_root_is_identity() {
     };
     let p: AnswerPartial = kdl_config::parse_str("answer").unwrap();
     assert_eq!(p.apply_to(base.clone()), base);
+}
+
+// --- Built-in scalar newtypes merge as ordinary leaves. ---
+
+#[derive(Clone, Debug, PartialEq, Kdl, KdlMerge, KdlPartial)]
+#[kdl(node = "newtypes")]
+struct NewtypeLeaves {
+    #[kdl(attr)]
+    id: Identifier,
+    #[kdl(attr)]
+    type_name: LenientIdentifier,
+    #[kdl(attr)]
+    retries: PositiveCount,
+    #[kdl(attr)]
+    timeout: Duration,
+    #[kdl(attr)]
+    weight: Weight,
+}
+
+#[test]
+fn built_in_identifier_newtypes_support_generated_partials() {
+    let base = NewtypeLeaves {
+        id: Identifier::new("base").unwrap(),
+        type_name: LenientIdentifier::new("list(string)"),
+        retries: PositiveCount::new(1).unwrap(),
+        timeout: Duration::from_secs(1),
+        weight: Weight::new(0.25).unwrap(),
+    };
+    let partial: NewtypeLeavesPartial = kdl_config::parse_str(
+        r#"newtypes id=overlay type_name="map(string)" retries=3 timeout="2s" weight=0.75"#,
+    )
+    .unwrap();
+
+    assert_eq!(
+        partial.apply_to(base),
+        NewtypeLeaves {
+            id: Identifier::new("overlay").unwrap(),
+            type_name: LenientIdentifier::new("map(string)"),
+            retries: PositiveCount::new(3).unwrap(),
+            timeout: Duration::from_secs(2),
+            weight: Weight::new(0.75).unwrap(),
+        }
+    );
+}
+
+// --- Repeated child nodes merge by an explicit stable identity. ---
+
+#[derive(Clone, Debug, PartialEq, Kdl, KdlMerge, KdlPartial)]
+#[kdl(node = "port")]
+struct KeyedPort {
+    #[kdl(attr, partial_key)]
+    name: Identifier,
+    #[kdl(attr)]
+    ty: LenientIdentifier,
+    #[kdl(attr, default)]
+    optional: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Kdl, KdlMerge, KdlPartial)]
+#[kdl(node = "ports")]
+struct KeyedPorts {
+    #[kdl(children, name = "port", default)]
+    ports: Vec<KeyedPort>,
+}
+
+fn keyed_port(name: &str, ty: &str, optional: bool) -> KeyedPort {
+    KeyedPort {
+        name: Identifier::new(name).unwrap(),
+        ty: LenientIdentifier::new(ty),
+        optional,
+    }
+}
+
+#[test]
+fn keyed_children_merge_in_place_and_preserve_base_order() {
+    let base = KeyedPorts {
+        ports: vec![
+            keyed_port("first", "string", false),
+            keyed_port("second", "number", false),
+        ],
+    };
+    let first: KeyedPortsPartial = kdl_config::parse_str(
+        r#"ports {
+            port name=second ty=string
+        }"#,
+    )
+    .unwrap();
+    let second: KeyedPortsPartial = kdl_config::parse_str(
+        r#"ports {
+            port name=second optional
+        }"#,
+    )
+    .unwrap();
+
+    assert_eq!(
+        second
+            .try_apply_to(first.try_apply_to(base).unwrap())
+            .unwrap(),
+        KeyedPorts {
+            ports: vec![
+                keyed_port("first", "string", false),
+                keyed_port("second", "string", true),
+            ],
+        }
+    );
+}
+
+#[test]
+fn keyed_children_reject_unknown_and_duplicate_keys_within_one_layer() {
+    let base = KeyedPorts {
+        ports: vec![keyed_port("present", "string", false)],
+    };
+    let unknown: KeyedPortsPartial = kdl_config::parse_str(
+        r#"ports {
+            port name=absent ty=number
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(
+        unknown.try_apply_to(base.clone()),
+        Err(kdl_config::merge::PartialConfigError::UnknownKey { field: "ports" })
+    );
+
+    let duplicate: KeyedPortsPartial = kdl_config::parse_str(
+        r#"ports {
+            port name=present ty=number
+            port name=present optional
+        }"#,
+    )
+    .unwrap();
+    assert_eq!(
+        duplicate.try_apply_to(base),
+        Err(kdl_config::merge::PartialConfigError::DuplicateKey { field: "ports" })
+    );
 }

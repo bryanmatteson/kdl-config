@@ -615,10 +615,21 @@ need to implement `DeepMerge`.
    generates a sibling `*Partial` type and its recursive `PartialConfig`
    implementation. Value, attribute, and flag leaves become `Option<T>` and
    replace a value when set. Child structs recurse into their own `*Partial`
-   types. A `Vec` honors `merge = "append"`, maps merge by key, and
-   `#[kdl(skip)]` fields are omitted and filled from the base. Mark a
-   child-placed enum, or another non-recursive leaf, with
-   `#[kdl(partial = "whole")]`.
+   types. A value `Vec` honors `merge = "append"`, maps merge by key, and
+   `#[kdl(skip)]` fields are omitted and filled from the base. Omission always
+   means "unchanged", never removal: that is what lets each layer express only
+   its own correction while remaining composable with every lower layer.
+
+   Repeated `children` can merge in place when their item type marks one
+   required scalar identity with `#[kdl(partial_key)]`. The generated partial
+   preserves the base order, applies only the fields present in the layer, and
+   rejects an unknown key or a duplicate key in one partial document through
+   `PartialConfig::try_apply_to`. A keyed partial does not append new children:
+   a sparse partial cannot honestly construct a complete item. Use a complete
+   lower layer, a keyed map, or an explicit application policy when additions
+   are needed. Mark a child-placed enum, `children_any` collection, or another
+   non-recursive leaf with `#[kdl(partial = "whole")]` for a wholesale
+   replacement.
 
 ```rust
 use kdl_config::merge::PartialConfig;
@@ -632,6 +643,25 @@ struct Answer {
 }
 // AnswerPartial / AgenticPartial are generated. A layer that sets only
 // `provider` leaves `model` and `agentic` untouched.
+```
+
+```rust
+use kdl_config::merge::PartialConfig;
+use kdl_config::{Identifier, Kdl, KdlMerge, KdlPartial};
+
+#[derive(Clone, Debug, Kdl, KdlMerge, KdlPartial)]
+struct Port {
+    #[kdl(attr, partial_key)] name: Identifier,
+    #[kdl(attr)] ty: String,
+}
+
+#[derive(Clone, Debug, Kdl, KdlMerge, KdlPartial)]
+struct Ports {
+    #[kdl(children, name = "port", default)] ports: Vec<Port>,
+}
+
+// A layer can change only the named port. It cannot accidentally remove or
+// add a sibling; an unknown name is reported by `try_apply_to`.
 ```
 
 2. **Explicit:** provide a hand-written mirror with `partial_for`:

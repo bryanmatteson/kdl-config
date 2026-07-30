@@ -1,0 +1,41 @@
+error[E0277]: the trait bound `Item: PartialKey` is not satisfied
+  --> tests/ui/partial_children_vec.rs:12:41
+   |
+12 | #[derive(Clone, Default, Kdl, KdlMerge, KdlPartial)]
+   |                                         ^^^^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `PartialKey` is not implemented for `Item`
+  --> tests/ui/partial_children_vec.rs:7:1
+   |
+ 7 | struct Item {
+   | ^^^^^^^^^^^
+note: required by a bound in `merge_keyed_children`
+  --> src/merge.rs
+   |
+   | pub fn merge_keyed_children<T, P>(
+   |        -------------------- required by a bound in this function
+...
+   |     T: DeepMerge + PartialKey,
+   |                    ^^^^^^^^^^ required by this bound in `merge_keyed_children`
+   = note: this error originates in the derive macro `KdlPartial` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `ItemPartial: PartialKey` is not satisfied
+  --> tests/ui/partial_children_vec.rs:12:41
+   |
+12 | #[derive(Clone, Default, Kdl, KdlMerge, KdlPartial)]
+   |                                         ^^^^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `PartialKey` is not implemented for `ItemPartial`
+  --> tests/ui/partial_children_vec.rs:6:41
+   |
+ 6 | #[derive(Clone, Default, Kdl, KdlMerge, KdlPartial)]
+   |                                         ^^^^^^^^^^
+note: required by a bound in `merge_keyed_children`
+  --> src/merge.rs
+   |
+   | pub fn merge_keyed_children<T, P>(
+   |        -------------------- required by a bound in this function
+...
+   |     P: PartialConfig<T> + PartialKey<Key = T::Key>,
+   |                           ^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `merge_keyed_children`
+   = note: this error originates in the derive macro `KdlPartial` (in Nightly builds, run with -Z macro-backtrace for more info)

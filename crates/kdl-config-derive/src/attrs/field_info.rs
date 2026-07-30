@@ -56,6 +56,8 @@ pub struct FieldInfo {
     pub schema: FieldSchemaOverride,
     /// `#[kdl(partial = "whole"|"leaf")]` (auto-partial recursion control).
     pub partial: Option<String>,
+    /// `#[kdl(partial_key)]` identity for a generated partial child.
+    pub partial_key: bool,
     /// `#[kdl(merge = "...")]` policy string (used by the auto-partial generator).
     pub merge: Option<String>,
 }
@@ -267,6 +269,7 @@ impl FieldInfo {
             from_is_try: false,
             schema: attrs.schema,
             partial: attrs.partial,
+            partial_key: attrs.partial_key,
             merge: attrs.merge,
         }))
     }
@@ -394,6 +397,7 @@ impl FieldInfo {
             from_is_try: attrs.try_from.is_some(),
             schema: attrs.schema,
             partial: attrs.partial,
+            partial_key: attrs.partial_key,
             merge: attrs.merge,
         }))
     }
@@ -457,6 +461,7 @@ impl FieldInfo {
                 || attrs.conflict.is_some()
                 || attrs.render.is_some()
                 || attrs.partial.is_some()
+                || attrs.partial_key
                 || attrs.merge.is_some()
                 || attrs.schema.skip
                 || attrs.schema.name.is_some()
@@ -486,6 +491,35 @@ impl FieldInfo {
                 err_span,
                 "identifier cannot be combined with from or try_from",
             ));
+        }
+
+        if attrs.partial_key {
+            let has_scalar_placement = attrs.placement.attr
+                || attrs.placement.keyed
+                || attrs.placement.positional.is_some();
+            if !is_value_like
+                || is_option_type(ty)
+                || is_vec
+                || is_option_vec
+                || !has_scalar_placement
+            {
+                return Err(syn::Error::new(
+                    err_span,
+                    "partial_key requires a required scalar attr, keyed, or positional field",
+                ));
+            }
+            if attrs.required == Some(false) || attrs.default.is_some() {
+                return Err(syn::Error::new(
+                    err_span,
+                    "partial_key cannot be optional or have a default",
+                ));
+            }
+            if attrs.partial.as_deref() == Some("whole") {
+                return Err(syn::Error::new(
+                    err_span,
+                    "partial_key cannot be combined with partial = \"whole\"",
+                ));
+            }
         }
 
         // Schema type override validation

@@ -3,7 +3,7 @@
     resolver = "2"
 
 [workspace.package]
-    version     = "0.4.4"
+    version     = "0.4.5"
     edition     = "2024"
     rust-version = "1.88"
     authors     = ["Bryan"]
@@ -18,7 +18,7 @@
 
 [workspace.dependencies]
     kdl               = "=6.5.0"
-    kdl-config-derive = { version = "0.4.4", path = "crates/kdl-config-derive" }
+    kdl-config-derive = { version = "0.4.5", path = "crates/kdl-config-derive" }
     kdl-config        = { path = "crates/kdl-config" }
 
 [workspace.lints.clippy]

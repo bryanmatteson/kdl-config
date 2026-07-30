@@ -4,7 +4,7 @@ use std::{
     hash::Hash,
 };
 
-use crate::newtypes::{Duration, Weight};
+use crate::newtypes::{Duration, Identifier, LenientIdentifier, PositiveCount, Weight};
 
 /// Trait for deep-merging configuration values.
 ///
@@ -136,6 +136,8 @@ impl DeepMerge for Duration {
     }
 }
 
+impl_deep_merge_replace!(Identifier, LenientIdentifier, PositiveCount);
+
 // ============================================================================
 // Option implementation
 // ============================================================================
@@ -264,10 +266,123 @@ impl<T: DeepMerge> MergeOption<T> for T {
 /// Partial configuration wrapper for optional fields.
 ///
 /// Used for configuration layers where all fields are optional (env vars, CLI flags).
-/// Call `.apply_to(base)` to merge into a complete config.
+/// Call `.apply_to(base)` to merge into a complete config. Generated partials
+/// with keyed child collections can use [`PartialConfig::try_apply_to`] to
+/// report an overlay entry that does not match the base collection.
 pub trait PartialConfig<T: DeepMerge> {
     /// Apply this partial config as an overlay on the base config.
     fn apply_to(self, base: T) -> T;
+
+    /// Fallibly apply this partial config as an overlay on the base config.
+    ///
+    /// Existing manual implementations retain their `apply_to` behaviour. The
+    /// generated implementation overrides this for keyed child collections so
+    /// callers can handle an unknown or duplicate key without a panic.
+    fn try_apply_to(self, base: T) -> Result<T, PartialConfigError>
+    where
+        Self: Sized,
+    {
+        Ok(self.apply_to(base))
+    }
+}
+
+/// Identity used to match a partial child against a complete child.
+///
+/// `#[kdl(partial_key)]` generates this implementation for a base type and its
+/// generated partial mirror. It is public so explicitly written partials can
+/// participate in the same keyed collection merge.
+pub trait PartialKey {
+    /// The stable identity shared by a base child and its partial mirror.
+    type Key: Eq;
+
+    /// Return this child's stable identity.
+    fn partial_key(&self) -> &Self::Key;
+}
+
+/// A keyed partial collection could not be applied without changing its base.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PartialConfigError {
+    /// An overlay mentioned an entry that is not present in the base layer.
+    UnknownKey {
+        /// Rust field name of the repeated child collection.
+        field: &'static str,
+    },
+    /// An overlay mentioned the same entry more than once.
+    DuplicateKey {
+        /// Rust field name of the repeated child collection.
+        field: &'static str,
+    },
+}
+
+impl std::fmt::Display for PartialConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownKey { field } => {
+                write!(
+                    f,
+                    "partial field `{field}` contains a key not present in the base layer"
+                )
+            }
+            Self::DuplicateKey { field } => {
+                write!(
+                    f,
+                    "partial field `{field}` contains the same key more than once"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for PartialConfigError {}
+
+/// Merge partial child entries onto base entries by their generated
+/// [`PartialKey`], preserving the base collection's order.
+///
+/// Partial layers intentionally cannot add children: an incomplete generated
+/// partial has no principled way to construct a complete new entry. Unknown
+/// keys therefore return an error instead of being guessed or dropped.
+pub fn merge_keyed_children<T, P>(
+    base: Vec<T>,
+    partial: Vec<P>,
+    field: &'static str,
+) -> Result<Vec<T>, PartialConfigError>
+where
+    T: DeepMerge + PartialKey,
+    P: PartialConfig<T> + PartialKey<Key = T::Key>,
+{
+    for (index, child) in partial.iter().enumerate() {
+        if partial[..index]
+            .iter()
+            .any(|previous| previous.partial_key() == child.partial_key())
+        {
+            return Err(PartialConfigError::DuplicateKey { field });
+        }
+    }
+
+    let mut partial = partial.into_iter().map(Some).collect::<Vec<_>>();
+    let mut merged = Vec::with_capacity(base.len());
+    for child in base {
+        let matching = partial.iter().position(|candidate| {
+            candidate
+                .as_ref()
+                .is_some_and(|candidate| candidate.partial_key() == child.partial_key())
+        });
+        match matching {
+            Some(index) => {
+                let overlay = partial[index]
+                    .take()
+                    .expect("matched partial entry is present");
+                merged.push(overlay.try_apply_to(child)?);
+            }
+            None => merged.push(child),
+        }
+    }
+
+    if partial.iter().any(Option::is_some) {
+        return Err(PartialConfigError::UnknownKey { field });
+    }
+
+    Ok(merged)
 }
 
 #[cfg(test)]

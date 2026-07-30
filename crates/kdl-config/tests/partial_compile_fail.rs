@@ -2,7 +2,8 @@
 //! generator reports a descriptive compile error instead of applying incorrect
 //! merge semantics (kdl-config plan, Change 3 negative stopping criterion).
 //!
-//! Covered here (stable `syn::Error` diagnostics): registry-as-`Vec`, `modifier`.
+//! Covered here (stable `syn::Error` diagnostics): registry-as-`Vec`, repeated
+//! `children`-as-`Vec`, and `modifier`.
 //! The "nested type missing `#[derive(KdlPartial)]`" case is the standard rustc
 //! `cannot find type \`<T>Partial\`` error (documented in the README); it is not
 //! stderr-locked here because rustc's surrounding suggestions vary by toolchain.

@@ -110,6 +110,7 @@ fn generate_auto_partial(input: &DeriveInput) -> syn::Result<TokenStream> {
 
     let mut partial_fields = Vec::new();
     let mut apply_exprs = Vec::new();
+    let mut partial_keys = Vec::new();
 
     for field in &named.named {
         let ident = field.ident.as_ref().expect("named field has an identifier");
@@ -121,6 +122,9 @@ fn generate_auto_partial(input: &DeriveInput) -> syn::Result<TokenStream> {
         let Some(info) = info else { continue };
         if info.is_skipped {
             continue;
+        }
+        if info.partial_key {
+            partial_keys.push((ident.clone(), field.ty.clone()));
         }
 
         // Map the field shape first; whether the mirror field is `Option`-typed
@@ -134,13 +138,44 @@ fn generate_auto_partial(input: &DeriveInput) -> syn::Result<TokenStream> {
         apply_exprs.push(apply);
     }
 
+    if partial_keys.len() > 1 {
+        return Err(syn::Error::new_spanned(
+            base_ident,
+            "KdlPartial: a type may have only one #[kdl(partial_key)] field",
+        ));
+    }
+
     let partial_ident = format_ident!("{}Partial", base_ident);
     let rename_attr = rename_all_attr(&struct_attrs);
     let field_order_attr = field_order_attr(&struct_attrs);
     let base_update = (apply_exprs.len() < named.named.len()).then(|| quote! { ..base });
+    // A required partial key deliberately has no sensible default. Keep the
+    // convenient generated Default impl for ordinary all-optional mirrors.
+    let default_derive = partial_keys
+        .is_empty()
+        .then(|| quote! { , ::core::default::Default });
+    let partial_key_impl = partial_keys.first().map(|(key_ident, key_ty)| {
+        quote! {
+            impl ::kdl_config::merge::PartialKey for #base_ident {
+                type Key = #key_ty;
+
+                fn partial_key(&self) -> &Self::Key {
+                    &self.#key_ident
+                }
+            }
+
+            impl ::kdl_config::merge::PartialKey for #partial_ident {
+                type Key = #key_ty;
+
+                fn partial_key(&self) -> &Self::Key {
+                    &self.#key_ident
+                }
+            }
+        }
+    });
 
     Ok(quote! {
-        #[derive(::core::clone::Clone, ::core::fmt::Debug, ::core::default::Default, ::kdl_config::Kdl)]
+        #[derive(::core::clone::Clone, ::core::fmt::Debug #default_derive, ::kdl_config::Kdl)]
         #rename_attr
         #field_order_attr
         #vis struct #partial_ident {
@@ -149,12 +184,21 @@ fn generate_auto_partial(input: &DeriveInput) -> syn::Result<TokenStream> {
 
         impl ::kdl_config::merge::PartialConfig<#base_ident> for #partial_ident {
             fn apply_to(self, base: #base_ident) -> #base_ident {
-                #base_ident {
+                self.try_apply_to(base).expect("keyed partial overlay does not match its base")
+            }
+
+            fn try_apply_to(
+                self,
+                base: #base_ident,
+            ) -> ::core::result::Result<#base_ident, ::kdl_config::merge::PartialConfigError> {
+                ::core::result::Result::Ok(#base_ident {
                     #(#apply_exprs,)*
                     #base_update
-                }
+                })
             }
         }
+
+        #partial_key_impl
     })
 }
 
@@ -220,6 +264,15 @@ struct FieldMapping {
 fn map_field(info: &FieldInfo, ty: &Type) -> syn::Result<FieldMapping> {
     let ident = &info.ident;
 
+    // Identity identifies a child for the parent collection. It is required in
+    // the partial mirror and never changes the base entry itself.
+    if info.partial_key {
+        return Ok(FieldMapping {
+            partial_ty: quote! { #ty },
+            apply: quote! { #ident: base.#ident },
+        });
+    }
+
     // `#[kdl(partial = "whole")]` forces a leaf override regardless of
     // placement. This supports child-placed enums and foreign types.
     if info.partial.as_deref() == Some("whole") {
@@ -254,6 +307,19 @@ fn map_field(info: &FieldInfo, ty: &Type) -> syn::Result<FieldMapping> {
             "KdlPartial: a `registry` field must use a BTreeMap/HashMap to merge by key across \
              layers; a Vec<(String, T)> registry would replace rather than merge — use a map or \
              #[kdl(partial = \"whole\")]",
+        ));
+    }
+
+    // A homogeneous repeated child collection can merge its partial entries by
+    // the `partial_key` declared on its item type. `children_any` has no single
+    // item identity contract, so it remains an explicit/whole-only shape.
+    if info.placement.children && (info.is_vec || info.is_option_vec) {
+        return keyed_children_mapping(info, ty);
+    }
+    if info.placement.children_any && (info.is_vec || info.is_option_vec) {
+        return Err(syn::Error::new_spanned(
+            ident,
+            "KdlPartial: a `children_any` Vec has no single merge key across layers; use an explicit partial implementation or #[kdl(partial = \"whole\")] for a wholesale override",
         ));
     }
 
@@ -292,6 +358,57 @@ fn map_field(info: &FieldInfo, ty: &Type) -> syn::Result<FieldMapping> {
     // Everything else is a scalar/value leaf: attr, value, flag, positional,
     // keyed, or a single `children_any` choice — a wholesale override.
     Ok(leaf_mapping(info, ty))
+}
+
+/// Map a repeated child collection to its generated item partial and merge it
+/// by `#[kdl(partial_key)]`. The trait bound gives a direct Rust diagnostic if
+/// the item type has not declared a key.
+fn keyed_children_mapping(info: &FieldInfo, ty: &Type) -> syn::Result<FieldMapping> {
+    let ident = &info.ident;
+    let item_ty = if info.is_option_vec {
+        extract_inner_type(ty).and_then(extract_inner_type)
+    } else {
+        extract_inner_type(ty)
+    }
+    .ok_or_else(|| {
+        syn::Error::new_spanned(
+            ident,
+            "KdlPartial: a `children` field must contain a named item type",
+        )
+    })?;
+    let item_ident = type_last_ident(item_ty).ok_or_else(|| {
+        syn::Error::new_spanned(
+            ident,
+            "KdlPartial: a `children` field must contain a named item type",
+        )
+    })?;
+    let item_partial = format_ident!("{}Partial", item_ident);
+    let field_name = LitStr::new(&ident.to_string(), ident.span());
+
+    if info.is_option_vec {
+        return Ok(FieldMapping {
+            partial_ty: quote! { ::core::option::Option<::std::vec::Vec<#item_partial>> },
+            apply: quote! {
+                #ident: match self.#ident {
+                    ::core::option::Option::Some(partial) => ::core::option::Option::Some(
+                        ::kdl_config::merge::merge_keyed_children(
+                            base.#ident.unwrap_or_default(),
+                            partial,
+                            #field_name,
+                        )?
+                    ),
+                    ::core::option::Option::None => base.#ident,
+                }
+            },
+        });
+    }
+
+    Ok(FieldMapping {
+        partial_ty: quote! { ::std::vec::Vec<#item_partial> },
+        apply: quote! {
+            #ident: ::kdl_config::merge::merge_keyed_children(base.#ident, self.#ident, #field_name)?
+        },
+    })
 }
 
 /// Leaf override: already-`Option` values keep their type and deep-merge (Some
@@ -341,7 +458,7 @@ fn recurse_mapping(info: &FieldInfo, ty: &Type, flatten: bool) -> syn::Result<Fi
             apply: quote! {
                 #ident: match self.#ident {
                     ::core::option::Option::Some(p) => ::core::option::Option::Some(
-                        ::kdl_config::merge::PartialConfig::apply_to(p, base.#ident.unwrap_or_default())
+                        ::kdl_config::merge::PartialConfig::try_apply_to(p, base.#ident.unwrap_or_default())?
                     ),
                     ::core::option::Option::None => base.#ident,
                 }
@@ -355,7 +472,7 @@ fn recurse_mapping(info: &FieldInfo, ty: &Type, flatten: bool) -> syn::Result<Fi
         return Ok(FieldMapping {
             partial_ty: quote! { #sub_partial },
             apply: quote! {
-                #ident: ::kdl_config::merge::PartialConfig::apply_to(self.#ident, base.#ident)
+                #ident: ::kdl_config::merge::PartialConfig::try_apply_to(self.#ident, base.#ident)?
             },
         });
     }
@@ -364,8 +481,8 @@ fn recurse_mapping(info: &FieldInfo, ty: &Type, flatten: bool) -> syn::Result<Fi
     Ok(FieldMapping {
         partial_ty: quote! { ::core::option::Option<#sub_partial> },
         apply: quote! {
-            #ident: match self.#ident {
-                ::core::option::Option::Some(p) => ::kdl_config::merge::PartialConfig::apply_to(p, base.#ident),
+                #ident: match self.#ident {
+                    ::core::option::Option::Some(p) => ::kdl_config::merge::PartialConfig::try_apply_to(p, base.#ident)?,
                 ::core::option::Option::None => base.#ident,
             }
         },

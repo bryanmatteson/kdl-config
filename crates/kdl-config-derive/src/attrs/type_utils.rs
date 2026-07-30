@@ -129,6 +129,27 @@ pub fn is_identifier_type(ty: &Type) -> bool {
     }
 }
 
+/// Check if a type is one of the built-in scalar newtypes.
+///
+/// These types implement the same value conversion traits as the primitive
+/// scalar types. Recognising them here keeps attribute placement and generated
+/// partials consistent with their runtime behaviour.
+pub fn is_builtin_scalar_newtype(ty: &Type) -> bool {
+    match ty {
+        Type::Path(TypePath { path, .. }) => path
+            .segments
+            .last()
+            .map(|s| {
+                matches!(
+                    s.ident.to_string().as_str(),
+                    "Identifier" | "LenientIdentifier" | "Duration" | "Weight" | "PositiveCount"
+                )
+            })
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
 /// Check if a type can be used as a registry key.
 pub fn is_registry_key_type(ty: &Type) -> bool {
     is_string_type(ty) || is_identifier_type(ty)
@@ -198,7 +219,11 @@ pub fn is_modifier_type(ty: &Type) -> bool {
 
 /// Check if a type is a scalar value type.
 pub fn is_value_type(ty: &Type) -> bool {
-    if is_bool_type(ty) || is_string_type(ty) || is_numeric_type(ty) || is_identifier_type(ty) {
+    if is_bool_type(ty)
+        || is_string_type(ty)
+        || is_numeric_type(ty)
+        || is_builtin_scalar_newtype(ty)
+    {
         return true;
     }
 

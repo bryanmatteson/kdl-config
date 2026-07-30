@@ -50,25 +50,24 @@ struct Item {
     x: u32,
 }
 
-// A `children` Vec is a *required* node unless `default` makes it optional.
-// `default` must remain on the non-Option mirror field because stripping
-// it would make every layer require the list (regression: ConfigPartial's
-// `builds_raw`/`build` became `MissingRequired`).
+// A whole `children` replacement becomes `Option<Vec<T>>` in the generated
+// partial. Its base `default` is stripped with the other leaf defaults, so an
+// omitted list decodes to `None` and leaves the lower layer unchanged.
 #[derive(Clone, Default, Debug, PartialEq, Kdl, KdlMerge, KdlPartial)]
 struct WithList {
-    #[kdl(children, name = "item", default)]
+    #[kdl(children, name = "item", default, partial = "whole")]
     items: Vec<Item>,
     #[kdl(attr)]
     name: String,
 }
 
 #[test]
-fn vec_default_kept_so_partial_field_stays_optional() {
+fn whole_vec_partial_stays_optional_when_omitted() {
     let base = WithList {
         items: vec![Item { x: 1 }],
         name: "base".into(),
     };
-    // Omitting the children list MUST decode (Vec default kept => not required).
+    // Omitting the children list MUST decode (the partial field is Option<Vec<_>>).
     let p: WithListPartial = kdl_config::parse_str("withlist name=\"layer\"")
         .expect("partial decodes with the children list omitted");
     let out = p.apply_to(base);

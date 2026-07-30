@@ -899,6 +899,14 @@ fn parse_field_meta(meta: &syn::meta::ParseNestedMeta, raw: &mut RawFieldAttrs) 
                 ));
             }
         }
+        Some("partial_key") => {
+            raw.partial_key = if meta.input.peek(syn::Token![=]) {
+                let lit: syn::LitBool = meta.value()?.parse()?;
+                lit.value()
+            } else {
+                true
+            };
+        }
 
         Some(name) => {
             return Err(syn::Error::new_spanned(
