@@ -8,31 +8,28 @@ use crate::{Value, value_to_kdl_entry};
 /// Capture keyed attributes that no modeled field claimed.
 #[doc(hidden)]
 pub fn capture_rest_attrs(node: &KdlNode, claims: &mut Claims) -> BTreeMap<String, Value> {
-    let mut grouped: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    let mut captured: BTreeMap<String, Value> = BTreeMap::new();
 
-    for entry in node.entries() {
+    for (entry_index, entry) in node.entries().iter().enumerate() {
         let Some(name) = entry.name() else {
             continue;
         };
         let key = name.value();
-        if claims.is_attr_claimed(key) {
+        if claims.is_entry_claimed(entry_index, key) {
             continue;
         }
-        grouped
-            .entry(key.to_string())
-            .or_default()
-            .push(Value::from(entry.value()));
-    }
-
-    let mut captured = BTreeMap::new();
-    for (key, mut values) in grouped {
-        claims.claim_attr(&key);
-        let value = if values.len() == 1 {
-            values.pop().expect("single captured value")
-        } else {
-            Value::Array(values)
-        };
-        captured.insert(key, value);
+        claims.claim_entry(entry_index);
+        let value = Value::from(entry.value());
+        match captured.get_mut(key) {
+            Some(Value::Array(values)) => values.push(value),
+            Some(existing) => {
+                let first = std::mem::replace(existing, Value::Null);
+                *existing = Value::Array(vec![first, value]);
+            }
+            None => {
+                captured.insert(key.to_owned(), value);
+            }
+        }
     }
     captured
 }
@@ -169,9 +166,38 @@ fn value_atoms(value: &Value) -> Vec<&Value> {
 }
 
 fn nodes_semantically_equal(left: &KdlNode, right: &KdlNode) -> bool {
-    let mut left = left.clone();
-    let mut right = right.clone();
-    left.clear_format_recursive();
-    right.clear_format_recursive();
-    left == right
+    if left.name().value() != right.name().value()
+        || left.ty().map(|t| t.value()) != right.ty().map(|t| t.value())
+    {
+        return false;
+    }
+
+    let left_entries = left.entries();
+    let right_entries = right.entries();
+    if left_entries.len() != right_entries.len() {
+        return false;
+    }
+    for (le, re) in left_entries.iter().zip(right_entries.iter()) {
+        if le.name().map(|n| n.value()) != re.name().map(|n| n.value())
+            || le.ty().map(|t| t.value()) != re.ty().map(|t| t.value())
+            || le.value() != re.value()
+        {
+            return false;
+        }
+    }
+
+    match (left.children(), right.children()) {
+        (None, None) => true,
+        (Some(lc), None) => lc.nodes().is_empty(),
+        (None, Some(rc)) => rc.nodes().is_empty(),
+        (Some(lc), Some(rc)) => {
+            let ln = lc.nodes();
+            let rn = rc.nodes();
+            ln.len() == rn.len()
+                && ln
+                    .iter()
+                    .zip(rn.iter())
+                    .all(|(l, r)| nodes_semantically_equal(l, r))
+        }
+    }
 }

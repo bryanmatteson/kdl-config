@@ -68,8 +68,8 @@ fn captures_only_unclaimed_keyed_attrs_and_children() {
     assert_eq!(
         lifecycle.extra.get("future"),
         Some(&Value::Array(vec![
-            Value::String("one".to_string()),
-            Value::String("two".to_string()),
+            Value::String("one".into()),
+            Value::String("two".into()),
         ]))
     );
     assert_eq!(lifecycle.extra_blocks.len(), 1);
@@ -133,7 +133,7 @@ fn canonical_render_places_sorted_extras_after_modeled_fields() {
         ignore_changes: vec!["tags".to_string()],
         extra: BTreeMap::from([
             ("zeta".to_string(), Value::Int(2)),
-            ("alpha".to_string(), Value::String("first".to_string())),
+            ("alpha".to_string(), Value::String("first".into())),
         ]),
         extra_blocks: vec![
             "precondition condition=ready".parse().unwrap(),
@@ -193,7 +193,7 @@ fn roundtrip_updates_only_changed_residual_values() {
         .value_mut()
         .extra
         .insert("added".to_string(), Value::Bool(true));
-    let mut changed = kdl_config::value_to_kdl_entry(&Value::String("new".to_string()));
+    let mut changed = kdl_config::value_to_kdl_entry(&Value::String("new".into()));
     changed.set_name(Some("value"));
     parsed.value_mut().extra_blocks[0].entries_mut()[0] = changed;
 

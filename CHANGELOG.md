@@ -6,6 +6,71 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-01
+
+### Breaking Changes
+
+- `Value::String` now stores `KdlStr` (an inline small-string type storing up to
+  23 bytes without heap allocation) instead of `String`. `From<String>`,
+  `From<&str>`, `Value::as_str()`, `Deref<Target = str>`, and `PartialEq` with
+  `str`/`&str`/`String` continue to work; code matching `Value::String(s)` and
+  requiring an owned `String` can call `s.into_string()` or `s.to_owned()`.
+- `Node` uses a compact flat representation (`name: KdlStr`, inline-4 attribute
+  storage, lazily allocated metadata) to eliminate per-node map/metadata heap
+  allocations. Public accessor methods (`args()`, `attrs()`, `attr()`,
+  `extra_attrs()`, `flags()`, `children()`, etc.) remain intact.
+- `KdlRender` adds a default method `render_node_in(&self, arena, name) -> ArenaNode<'_>`
+  (automatically overridden by derives for single-slab IR construction).
+
+### Added
+
+- **Arena-backed zero-copy decoding & single-digit allocations**:
+  - `KdlArena` bump allocator (`new`, `with_capacity`, `for_source`, `reset`,
+    `bytes_allocated`, `alloc`, `alloc_str`, `alloc_cow`, `alloc_slice_copy`).
+  - Borrowed arena value and IR types: `ArenaIdent<'a>`, `ArenaLenientIdent<'a>`,
+    `ArenaValue<'a>`, `ArenaNode<'a>`, and `ToArenaValue`.
+  - `KdlDecodeIn<'a>`, `FromKdlValueIn<'a>`, `parse_str_in`,
+    `parse_str_in_with_config`, `parse_file_in`, and `parse_file_in_with_config`.
+  - `#[derive(Kdl)]`, `#[derive(KdlNode)]`, and `#[derive(KdlChoice)]` support
+    for borrowed structs and enums carrying a lifetime `'a` (`&'a str`,
+    `Cow<'a, str>`, `ArenaIdent<'a>`, `ArenaLenientIdent<'a>`, `&'a [T]`,
+    `&'a mut [T]`, `#[kdl(rest_attrs)]` as `&'a [(&'a str, ArenaValue<'a>)]`,
+    and `#[kdl(rest_children)]` as `&'a [ArenaNode<'a>]`).
+  - `RoundTripIn<'a, T>`, `parse_str_roundtrip_in`, and
+    `parse_str_roundtrip_in_with_config` for arena-backed format-preserving
+    in-place edits.
+- **Zero-allocation buffer rendering helpers**:
+  - `to_kdl_into`, `to_kdl_document_into`, `to_kdl_document_into_with_config`,
+    `RoundTripAst::to_kdl_into`, and `RoundTripIn::to_kdl_into`.
+- **Inline small string**: `KdlStr` (re-exported at crate root), implementing
+  `FromKdlValue`, `Display`, `Deref<Target = str>`, and optional `serde`.
+- **Allocation & hardware performance benchmarks**: added `allocs` (counting
+  global allocator) and `perf` (wall time, CPU time, hardware instructions/cycles)
+  benchmarks under `crates/kdl-config/benches/`.
+
+### Changed
+
+- Replaced fallback parsing with a full zero-fallback KDL v2 streaming parser
+  covering nested `/* /* */ */` comments, `/-` slashdash, `(type)` annotations,
+  multiline/raw strings, underscores and radix literals, and streaming local
+  sigil (`&name` / `*name`) fragment expansion.
+- Streaming canonical rendering (`KdlRender`) and streaming format-preserving
+  round-trip patching (`KdlUpdate::patch_stream`) avoid intermediate `KdlDocument`
+  and `Node` allocations on the common path.
+- Internal derive-codegen helper re-exports are now `#[doc(hidden)]` for cleaner
+  API documentation.
+
+### Fixed
+
+- `Node::render` now honors `bare_identifiers` consistently with `render_node`
+  and `ArenaNode::render`.
+
+## [0.4.5] - 2026-07-30
+
+### Added
+
+- Keyed partial child support (`#[kdl(partial_key)]`) for `#[derive(KdlPartial)]`.
+
 ## [0.4.4] - 2026-07-29
 
 ### Added
@@ -108,7 +173,9 @@ All notable changes to this project are documented here. The format follows
 - `Identifier`, a validated string newtype that renders as a bare KDL
   identifier in canonical and round-trip output.
 
-[Unreleased]: https://github.com/bryanmatteson/kdl-config/compare/v0.4.4...HEAD
+[Unreleased]: https://github.com/bryanmatteson/kdl-config/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/bryanmatteson/kdl-config/compare/v0.4.5...v0.5.0
+[0.4.5]: https://github.com/bryanmatteson/kdl-config/compare/v0.4.4...v0.4.5
 [0.4.4]: https://github.com/bryanmatteson/kdl-config/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/bryanmatteson/kdl-config/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/bryanmatteson/kdl-config/compare/v0.4.1...v0.4.2

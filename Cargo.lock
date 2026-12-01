@@ -125,7 +125,7 @@ dependencies = [
 
 [[package]]
 name = "kdl-config"
-version = "0.4.5"
+version = "0.5.0"
 dependencies = [
  "kdl",
  "kdl-config-derive",
@@ -138,7 +138,7 @@ dependencies = [
 
 [[package]]
 name = "kdl-config-derive"
-version = "0.4.5"
+version = "0.5.0"
 dependencies = [
  "kdl-config",
  "proc-macro2",

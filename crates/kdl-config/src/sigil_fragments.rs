@@ -159,9 +159,8 @@ fn load_sigil_library(
             path.display()
         ))
     })?;
-    let mut doc: KdlDocument = contents.parse().map_err(|err: kdl::KdlError| {
-        let mut error = KdlConfigError::from_kdl_parse_error("KDL fragment library", err)
-            .with_source_path(path);
+    let mut doc = crate::parse_kdl_document(&contents, "KDL fragment library").map_err(|err| {
+        let mut error = err.with_source_path(path);
         error.struct_name = format!("fragment library {}", path.display());
         error
     })?;
@@ -194,6 +193,9 @@ fn load_sigil_library(
 }
 
 fn take_imports(doc: &mut KdlDocument) -> Result<Vec<String>, KdlConfigError> {
+    if !doc.nodes().iter().any(is_import_node) {
+        return Ok(Vec::new());
+    }
     let mut imports = Vec::new();
     let mut kept = Vec::with_capacity(doc.nodes().len());
     for node in doc.nodes_mut().drain(..) {
@@ -271,6 +273,9 @@ fn collect_definitions(
     local: bool,
     had_fragments: &mut bool,
 ) -> Result<(), KdlConfigError> {
+    if !doc.nodes().iter().any(is_sigil_definition) {
+        return Ok(());
+    }
     let mut kept = Vec::with_capacity(doc.nodes().len());
     for node in doc.nodes_mut().drain(..) {
         if is_sigil_definition(&node) {
@@ -448,6 +453,30 @@ fn expand_node(
             "@unset and @arg are allowed only as children of a node containing a fragment splat",
         ));
     }
+
+    let mut has_splat = false;
+    for entry in node.entries() {
+        if entry.name().is_none()
+            && !quoted_entry(entry)
+            && matches!(entry.value(), KdlValue::String(value) if value == "*")
+        {
+            return Err(fragment_error("fragment splat name cannot be empty"));
+        }
+        if splat_name(entry).is_some() {
+            has_splat = true;
+            break;
+        }
+    }
+
+    if !has_splat {
+        if let Some(children) = node.children_mut() {
+            for child in children.nodes_mut() {
+                expand_node(child, registry, location, expansion, stack)?;
+            }
+        }
+        return Ok(());
+    }
+
     let target = node.base_name().to_string();
     let original_entries = std::mem::take(node.entries_mut());
     let mut entries: Vec<(KdlEntry, EntryOrigin)> = Vec::with_capacity(original_entries.len());
@@ -507,23 +536,8 @@ fn expand_node(
     let local_children = node
         .children_mut()
         .take()
-        .map(|children| children.nodes().to_vec())
+        .map(|mut children| std::mem::take(children.nodes_mut()))
         .unwrap_or_default();
-
-    if !had_splat {
-        let mut children = local_children;
-        for child in &mut children {
-            expand_node(child, registry, location, expansion, stack)?;
-        }
-        if children.is_empty() {
-            node.clear_children();
-        } else {
-            let mut child_doc = KdlDocument::new();
-            child_doc.nodes_mut().extend(children);
-            node.set_children(child_doc);
-        }
-        return Ok(());
-    }
 
     let mut ordinary_local = Vec::new();
     let mut unsets = Vec::new();

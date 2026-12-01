@@ -13,13 +13,13 @@ Add the following to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-kdl-config = "0.4.3"
+kdl-config = "0.5"
 ```
 
 Optional features:
 
 - `regex` (default) — enables runtime `pattern` validation via the `regex` crate.
-- `serde` — enables `Serialize` and `Deserialize` support on built-in newtypes (`Duration`, `Weight`, `PositiveCount`, `Identifier`, `LenientIdentifier`, `Scalar`).
+- `serde` — enables `Serialize` and `Deserialize` support on built-in newtypes (`Duration`, `Weight`, `PositiveCount`, `Identifier`, `LenientIdentifier`, `KdlStr`, `Scalar`) and `Serialize` on arena identifier types (`ArenaIdent`, `ArenaLenientIdent`).
 
 ## Quick Start
 
@@ -116,14 +116,84 @@ Users only need to depend on `kdl-config`; derive macros are re-exported automat
 
 | Trait | Description |
 | --- | --- |
-| `KdlDecode` | Parse a typed config from a `KdlNode`. |
-| `KdlRender` | Render a value into canonical KDL text. |
-| `KdlUpdate` | Update an existing `KdlNode` AST in-place (round-trip preserving). |
+| `KdlDecode` | Parse a typed owned config from KDL (`parse_str`, `parse_file`). |
+| `KdlDecodeIn<'a>` | Parse a typed borrowed config directly into a `KdlArena` (`parse_str_in`, `parse_file_in`) with single-digit total allocations. |
+| `KdlRender` | Render a value into canonical KDL text (`to_kdl`, `to_kdl_into`) or IR (`render_node`, `render_node_in`). |
+| `KdlUpdate` | Update an existing KDL document in-place while preserving comments and formatting (`RoundTripAst`, `RoundTripIn`). |
 | `KdlEncode` | Encode a value into a new `KdlNode`. |
 | `KdlSchema` | Describe the KDL schema for a type. |
-| `FromKdlValue` | Convert a KDL scalar value to a Rust type. |
+| `FromKdlValue` | Convert a KDL scalar value to an owned Rust type. |
+| `FromKdlValueIn<'a>` | Convert a KDL scalar value to a borrowed (`&'a str`, `ArenaIdent<'a>`, `ArenaValue<'a>`) or owned Rust type inside a `KdlArena`. |
 | `DeepMerge` | Merge one typed value onto another (`self.deep_merge(other)`). |
 | `PartialConfig<T>` | Apply an optional overlay shape to a complete base config (`apply_to`). |
+
+## Arena-Backed Zero-Copy Decoding
+
+For performance-sensitive workloads (large configs, hot reloads, compilers/PLNs, or server request loops), derive `KdlNode`, `KdlChoice`, or `Kdl` on structs and enums carrying a lifetime `'a` and decode into a `KdlArena`:
+
+```rust
+use kdl_config::{ArenaIdent, KdlArena, KdlNode, parse_str_in, to_kdl_into};
+
+#[derive(Debug, KdlNode)]
+#[kdl(node = "server")]
+struct ServerRef<'a> {
+    #[kdl(positional = 0)]
+    name: ArenaIdent<'a>,            // borrowed bare identifier (0 allocs)
+    #[kdl(attr)]
+    host: &'a str,                   // borrows directly from input `&str`
+    #[kdl(attr)]
+    port: u16,
+    #[kdl(children, name = "route")]
+    routes: &'a mut [RouteRef<'a>],  // slice stored inside `KdlArena`
+}
+
+#[derive(Debug, KdlNode)]
+#[kdl(node = "route")]
+struct RouteRef<'a> {
+    #[kdl(positional = 0)]
+    path: &'a str,
+}
+
+let src = r#"server api host="localhost" port=8080 { route "/health" }"#;
+
+// 1 heap allocation for the entire decoded tree:
+let mut arena = KdlArena::for_source(src);
+let server: ServerRef<'_> = parse_str_in(&arena, src).unwrap();
+assert_eq!(server.host, "localhost");
+assert_eq!(server.routes[0].path, "/health");
+
+// Render into a reusable buffer (0 allocs once sized):
+let mut buf = String::with_capacity(256);
+to_kdl_into(&server, "server", &mut buf);
+
+// Reset and reuse the arena on subsequent parses (0 heap allocations):
+drop(server);
+arena.reset();
+let server2: ServerRef<'_> = parse_str_in(&arena, src).unwrap();
+assert_eq!(server2.port, 8080);
+```
+
+Arena-backed structs also support:
+- **File loading**: `parse_file_in(&arena, path)` / `parse_file_in_with_config` stores the file source in `arena` so you do not need to manage a separate `String`.
+- **Residual capture**: `#[kdl(rest_attrs)]` as `&'a [(&'a str, ArenaValue<'a>)]` and `#[kdl(rest_children)]` as `&'a [ArenaNode<'a>]`.
+- **Single-slab IR**: `value.render_node_in(&arena, "root")` builds an `ArenaNode<'_>` tree directly inside `arena` (works on both owned and arena structs).
+- **Format-preserving in-place edits**: `parse_str_roundtrip_in(&arena, src)` lets you mutate `&'a mut [T]` children and fields in place and patch directly back into a `String` (`to_kdl`) or reusable buffer (`to_kdl_into`).
+
+Choose **owned structs** (`String`, `Vec<T>`) when you want `'static` values stored across threads or need schema generation, validation rules, `flatten`, `registry`, `children_map`, `from`/`try_from`, or `KdlPartial`/`KdlMerge`. Choose **arena structs** (`&'a str`, `&'a mut [T]`) when you want minimal heap allocations and maximum throughput.
+
+### Performance
+
+Benchmarked on a 2,500-node KDL catalog (154 KiB, `cargo bench -p kdl-config --bench allocs` and `--bench perf` on Apple Silicon):
+
+| Operation | Allocs | Temp bytes | Throughput |
+| --- | ---: | ---: | ---: |
+| Stock `kdl` crate (`KdlDocument::parse`) | 1,059,520 | 22.24 MiB | ~4 MiB/s |
+| Owned `parse_str_with_config::<Catalog>` | 2,251 | 0 B | ~210 MiB/s |
+| Arena `parse_str_in_with_config::<CatalogRef>` (fresh) | **1** | **0 B** | **~238 MiB/s** |
+| Arena `parse_str_in_with_config::<CatalogRef>` (reused) | **0** | **0 B** | **~240 MiB/s** |
+| `render_node_in` (2,501-node `ArenaNode` IR) | **1** | **0 B** | **~1,050 MiB/s** |
+| `to_kdl_into` (reusable buffer) | **0** | **0 B** | **~957 MiB/s** |
+| `parse_str_roundtrip_in` + edit + `to_kdl` (70 KiB tree) | **2** | — | **~144 MiB/s** |
 
 ### Open Choice Enums
 
@@ -180,7 +250,9 @@ describe the same input.
 - **Schema Generation**: Generate KDL schema metadata for your types with `KdlSchema`.
 - **Deny Unknown**: Reject unrecognized attributes and children with `deny_unknown`.
 - **Path Re-rooting**: Decode fields from nested paths with `path = "a.b"` or `path = "/a.b"`.
-- **Built-in Newtypes**: `Duration`, `Weight`, `PositiveCount`, `Identifier`, `LenientIdentifier`, and `Scalar<T>` for common config value patterns.
+- **Built-in Newtypes**: `Duration`, `Weight`, `PositiveCount`, `Identifier`, `LenientIdentifier`, `KdlStr`, `ArenaIdent<'a>`, `ArenaLenientIdent<'a>`, and `Scalar<T>` for common config value patterns.
+- **Arena-Backed Zero-Copy Decoding**: `KdlArena`, `parse_str_in`, `parse_file_in`, `RoundTripIn`, `ArenaNode`, and `render_node_in` for single-digit (or zero when reused) heap allocations.
+- **Zero-Alloc Buffer Rendering**: `to_kdl_into`, `to_kdl_document_into`, `RoundTripAst::to_kdl_into`, and `RoundTripIn::to_kdl_into`.
 - **Identifier Rendering**: Prefer bare syntax recursively with `#[kdl(bare_identifiers)]` or on selected string fields with `#[kdl(identifier)]`.
 - **Configurable Field Ordering**: `#[kdl(sort = "canonical" | "declaration" | "lexicographical")]` controls canonical KDL field order.
 - **Serde Integration**: Optional `serde` feature for serialization/deserialization of built-in newtypes.
@@ -907,8 +979,8 @@ struct Lifecycle {
 }
 ```
 
-`rest_attrs` requires `BTreeMap<String, Value>`. Repeated attributes are
-represented as `Value::Array`. `rest_children` requires `Vec<KdlNode>` and
+`rest_attrs` requires `BTreeMap<String, Value>` on owned structs (or `&'a [(&'a str, ArenaValue<'a>)]` / `&'a mut [...]` on arena structs). Repeated attributes are
+represented as `Value::Array` (`ArenaValue::Array`). `rest_children` requires `Vec<KdlNode>` on owned structs (or `&'a [ArenaNode<'a>]` / `&'a mut [...]` on arena structs) and
 keeps child order. Each capture attribute may appear at most once on a named
 struct.
 
@@ -969,10 +1041,12 @@ let mut parsed = parse_str_roundtrip::<Config>(src).unwrap();
 // If no changes are made, to_kdl() returns the original string unchanged.
 assert_eq!(parsed.to_kdl().unwrap(), src);
 
-// Mutate and re-render:
+// Mutate and re-render (or use `to_kdl_into(&mut buf)` to reuse a buffer):
 parsed.value_mut().name = "updated".to_string();
 let updated = parsed.to_kdl().unwrap();
 ```
+
+For arena-backed structs, [`parse_str_roundtrip_in`] / `RoundTripIn` performs streaming in-place patching without cloning the source string or allocating a `KdlDocument`.
 
 Fragment-aware round-trip updates are also supported via `to_kdl_fragment_aware()`, which pushes changes back into fragment definitions when safe.
 

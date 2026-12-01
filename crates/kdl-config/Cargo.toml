@@ -32,5 +32,13 @@
 [package.metadata.docs.rs]
 all-features = true
 
+[[bench]]
+    name    = "perf"
+    harness = false
+
+[[bench]]
+    name    = "allocs"
+    harness = false
+
 [lints]
 workspace = true

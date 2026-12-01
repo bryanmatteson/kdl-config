@@ -37,7 +37,7 @@ proptest! {
         let nodes: Vec<Node> = layers.iter().map(|names| layer_with_names(names)).collect();
         let merged = merge_layers_with(&nodes, LayerMerge::ByName);
         let expected: HashSet<String> = layers.into_iter().flatten().collect();
-        let merged_names: HashSet<String> = merged.children().iter().map(|c| c.name.clone()).collect();
+        let merged_names: HashSet<String> = merged.children().iter().map(|c| c.name.to_string()).collect();
         prop_assert_eq!(merged_names, expected);
     }
 

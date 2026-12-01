@@ -44,8 +44,10 @@ pub fn generate_kdl_impl(input: &DeriveInput) -> syn::Result<TokenStream> {
     match mode {
         DeriveMode::Node => {
             tokens.extend(super::derive_kdl_node_impl(input)?);
-            // Always generate KdlSchema so nested types satisfy trait bounds
-            tokens.extend(schema_gen::generate_schema_impl(input)?);
+            if input.generics.lifetimes().next().is_none() {
+                // Always generate KdlSchema for owned types so nested types satisfy trait bounds
+                tokens.extend(schema_gen::generate_schema_impl(input)?);
+            }
         }
         DeriveMode::Choice => {
             tokens.extend(choice_gen::generate_kdl_choice_impl(input, config.schema)?);

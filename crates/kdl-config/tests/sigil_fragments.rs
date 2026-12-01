@@ -847,7 +847,7 @@ fn legacy_keywords_treat_import_as_ordinary_data_without_io() {
     let import = parsed.child("@import").expect("ordinary @import node");
     assert_eq!(
         import.arg(0),
-        Some(&Value::String("missing.kdl".to_string()))
+        Some(&Value::String("missing.kdl".into()))
     );
     assert!(parsed.child("ordinary").is_some());
     assert!(!dir.join("missing.kdl").exists());

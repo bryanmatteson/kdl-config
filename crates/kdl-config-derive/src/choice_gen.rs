@@ -41,6 +41,11 @@ pub fn generate_kdl_choice_impl(
 ) -> syn::Result<TokenStream> {
     let enum_name = &input.ident;
     let enum_name_str = enum_name.to_string();
+    let lifetime = input.generics.lifetimes().next().map(|l| &l.lifetime);
+    let (impl_generics, ty_generics) = match lifetime {
+        Some(lt) => (quote! { <#lt> }, quote! { <#lt> }),
+        None => (quote! {}, quote! {}),
+    };
 
     let data_enum = match &input.data {
         Data::Enum(e) => e,
@@ -118,39 +123,6 @@ pub fn generate_kdl_choice_impl(
         });
     }
 
-    let parse_arms: Vec<TokenStream> = variants
-        .iter()
-        .filter_map(|variant| {
-            let ident = &variant.ident;
-            let kdl_name = &variant.kdl_name;
-            match &variant.kind {
-                VariantKind::Newtype(ty) => {
-                    Some(quote! {
-                        #kdl_name => {
-                            let payload_ctx = ctx.with_any_name();
-                            let inner = <#ty as ::kdl_config::KdlDecode>::decode(node, &payload_ctx)?;
-                            return Ok(Self::#ident(inner));
-                        }
-                    })
-                }
-                VariantKind::Unit => {
-                    Some(quote! {
-                        #kdl_name => {
-                            if !node.args().is_empty() || !node.attrs().is_empty() || node.iter_children().next().is_some() {
-                                return Err(::kdl_config::KdlConfigError::custom(
-                                    #enum_name_str,
-                                    format!("choice '{}' does not accept values", #kdl_name),
-                                ));
-                            }
-                            return Ok(Self::#ident);
-                        }
-                    })
-                }
-                VariantKind::Fallback(_) => None,
-            }
-        })
-        .collect();
-
     let valid_variant_names: Vec<&str> = variants
         .iter()
         .filter(|variant| !matches!(&variant.kind, VariantKind::Fallback(_)))
@@ -170,6 +142,130 @@ pub fn generate_kdl_choice_impl(
             };
             quote! {
                 return Ok(Self::#ident(#node));
+            }
+        })
+        .unwrap_or_else(|| quote! {});
+
+    let lazy_parse_arms: Vec<TokenStream> = variants
+        .iter()
+        .filter_map(|variant| {
+            let ident = &variant.ident;
+            let kdl_name = &variant.kdl_name;
+            match &variant.kind {
+                VariantKind::Newtype(ty) => Some(quote! {
+                    #kdl_name => {
+                        let payload_ctx = ctx.with_any_name();
+                        let inner = <#ty as ::kdl_config::KdlDecode>::decode_kdl_lazy(node, &payload_ctx)?;
+                        return Ok(Self::#ident(inner));
+                    }
+                }),
+                VariantKind::Unit => Some(quote! {
+                    #kdl_name => {
+                        if !node.entries().is_empty() || node.iter_children().next().is_some() {
+                            return Err(::kdl_config::KdlConfigError::custom(
+                                #enum_name_str,
+                                format!("choice '{}' does not accept values", #kdl_name),
+                            ));
+                        }
+                        return Ok(Self::#ident);
+                    }
+                }),
+                VariantKind::Fallback(_) => None,
+            }
+        })
+        .collect();
+
+    let fast_parse_arms: Vec<TokenStream> = variants
+        .iter()
+        .filter_map(|variant| {
+            let ident = &variant.ident;
+            let kdl_name = &variant.kdl_name;
+            match &variant.kind {
+                VariantKind::Newtype(ty) => Some(quote! {
+                    #kdl_name => {
+                        let payload_ctx = ctx.with_any_name();
+                        let inner = <#ty as ::kdl_config::KdlDecode>::decode_fast(node, &payload_ctx)?;
+                        return Ok(Self::#ident(inner));
+                    }
+                }),
+                VariantKind::Unit => Some(quote! {
+                    #kdl_name => {
+                        if !node.entries().is_empty() || node.has_children() {
+                            return Err(::kdl_config::KdlConfigError::custom(
+                                #enum_name_str,
+                                format!("choice '{}' does not accept values", #kdl_name),
+                            ));
+                        }
+                        return Ok(Self::#ident);
+                    }
+                }),
+                VariantKind::Fallback(_) => None,
+            }
+        })
+        .collect();
+    let fast_fallback_parse = variants
+        .iter()
+        .find(|variant| matches!(&variant.kind, VariantKind::Fallback(_)))
+        .map(|variant| {
+            let ident = &variant.ident;
+            let node_expr = match &variant.kind {
+                VariantKind::Fallback(FallbackStorage::Direct) => quote! { node.to_kdl_node() },
+                VariantKind::Fallback(FallbackStorage::Boxed) => {
+                    quote! { ::std::boxed::Box::new(node.to_kdl_node()) }
+                }
+                _ => unreachable!("filtered to fallback variants"),
+            };
+            quote! {
+                return Ok(Self::#ident(#node_expr));
+            }
+        })
+        .unwrap_or_else(|| quote! {});
+
+    let stream_parse_arms: Vec<TokenStream> = variants
+        .iter()
+        .filter_map(|variant| {
+            let ident = &variant.ident;
+            let kdl_name = &variant.kdl_name;
+            match &variant.kind {
+                VariantKind::Newtype(ty) => Some(quote! {
+                    #kdl_name => {
+                        let payload_ctx = ctx.with_any_name();
+                        let inner = <#ty as ::kdl_config::KdlDecode>::decode_stream_body(cursor, header, &payload_ctx)?;
+                        return Ok(Self::#ident(inner));
+                    }
+                }),
+                VariantKind::Unit => Some(quote! {
+                    #kdl_name => {
+                        let has_entries = !cursor.entries_of(header).is_empty();
+                        let has_children = cursor.consume_node_body_check_children(header)?;
+                        if has_entries || has_children {
+                            return Err(::kdl_config::KdlConfigError::custom(
+                                #enum_name_str,
+                                format!("choice '{}' does not accept values", #kdl_name),
+                            ));
+                        }
+                        return Ok(Self::#ident);
+                    }
+                }),
+                VariantKind::Fallback(_) => None,
+            }
+        })
+        .collect();
+    let stream_fallback_parse = variants
+        .iter()
+        .find(|variant| matches!(&variant.kind, VariantKind::Fallback(_)))
+        .map(|variant| {
+            let ident = &variant.ident;
+            let node_expr = match &variant.kind {
+                VariantKind::Fallback(FallbackStorage::Direct) => quote! { __node },
+                VariantKind::Fallback(FallbackStorage::Boxed) => {
+                    quote! { ::std::boxed::Box::new(__node) }
+                }
+                _ => unreachable!("filtered to fallback variants"),
+            };
+            quote! {
+                let __node = cursor.materialize_kdl_node(header)?;
+                return Ok(Self::#ident(#node_expr));
             }
         })
         .unwrap_or_else(|| quote! {});
@@ -217,6 +313,78 @@ pub fn generate_kdl_choice_impl(
         })
         .collect();
 
+    let render_size_hint_arms: Vec<TokenStream> = variants
+        .iter()
+        .map(|variant| {
+            let ident = &variant.ident;
+            let kdl_name_len = variant.kdl_name.len();
+            match &variant.kind {
+                VariantKind::Newtype(_) => quote! {
+                    Self::#ident(inner) => ::kdl_config::KdlRender::render_size_hint(inner) + #kdl_name_len,
+                },
+                VariantKind::Unit => quote! {
+                    Self::#ident => #kdl_name_len + 4,
+                },
+                VariantKind::Fallback(_) => quote! {
+                    Self::#ident(_) => 64,
+                },
+            }
+        })
+        .collect();
+
+    let render_node_arms: Vec<TokenStream> = variants
+        .iter()
+        .map(|variant| {
+            let ident = &variant.ident;
+            let kdl_name = &variant.kdl_name;
+            match &variant.kind {
+                VariantKind::Newtype(_) => {
+                    quote! {
+                        Self::#ident(inner) => inner.render_node(#kdl_name),
+                    }
+                }
+                VariantKind::Unit => {
+                    quote! {
+                        Self::#ident => ::kdl_config::Node::named(#kdl_name),
+                    }
+                }
+                VariantKind::Fallback(_) => {
+                    quote! {
+                        Self::#ident(inner) => ::kdl_config::node_from_kdl_node(inner),
+                    }
+                }
+            }
+        })
+        .collect();
+
+    let render_node_in_arms: Vec<TokenStream> = variants
+        .iter()
+        .map(|variant| {
+            let ident = &variant.ident;
+            let kdl_name = &variant.kdl_name;
+            match &variant.kind {
+                VariantKind::Newtype(_) => {
+                    quote! {
+                        Self::#ident(inner) => ::kdl_config::KdlRender::render_node_in(inner, arena, #kdl_name),
+                    }
+                }
+                VariantKind::Unit => {
+                    quote! {
+                        Self::#ident => ::kdl_config::ArenaNode::named(#kdl_name),
+                    }
+                }
+                VariantKind::Fallback(_) => {
+                    quote! {
+                        Self::#ident(inner) => {
+                            let __owned = ::kdl_config::node_from_kdl_node(inner);
+                            ::kdl_config::ArenaNode::from_owned_in(&__owned, arena)
+                        }
+                    }
+                }
+            }
+        })
+        .collect();
+
     let update_arms: Vec<TokenStream> = variants
         .iter()
         .map(|variant| {
@@ -226,7 +394,12 @@ pub fn generate_kdl_choice_impl(
                 VariantKind::Newtype(_ty) => {
                     quote! {
                         Self::#ident(inner) => {
-                            ::kdl_config::set_kdl_node_name_with_config(node, #kdl_name.to_string(), ctx.config);
+                            if node.name().value() != #kdl_name
+                                || (::kdl_config::uses_legacy_fragment_keywords(ctx.config)
+                                    && node.name().repr().is_none())
+                            {
+                                ::kdl_config::set_kdl_node_name_with_config(node, #kdl_name.to_string(), ctx.config);
+                            }
                             inner.update(node, ctx)?;
                         }
                     }
@@ -234,7 +407,12 @@ pub fn generate_kdl_choice_impl(
                 VariantKind::Unit => {
                     quote! {
                         Self::#ident => {
-                            ::kdl_config::set_kdl_node_name_with_config(node, #kdl_name.to_string(), ctx.config);
+                            if node.name().value() != #kdl_name
+                                || (::kdl_config::uses_legacy_fragment_keywords(ctx.config)
+                                    && node.name().repr().is_none())
+                            {
+                                ::kdl_config::set_kdl_node_name_with_config(node, #kdl_name.to_string(), ctx.config);
+                            }
                             node.entries_mut().clear();
                             if let Some(children) = node.children_mut() {
                                 children.nodes_mut().clear();
@@ -249,6 +427,39 @@ pub fn generate_kdl_choice_impl(
                         }
                     }
                 }
+            }
+        })
+        .collect();
+
+    let patch_arms: Vec<TokenStream> = variants
+        .iter()
+        .map(|variant| {
+            let ident = &variant.ident;
+            let kdl_name = &variant.kdl_name;
+            match &variant.kind {
+                VariantKind::Newtype(_) => quote! {
+                    Self::#ident(inner) => {
+                        if header.name_str() != #kdl_name {
+                            return Ok(false);
+                        }
+                        ::kdl_config::KdlUpdate::patch_stream(inner, cursor, header, ctx, out)
+                    }
+                },
+                VariantKind::Unit => quote! {
+                    Self::#ident => {
+                        if header.name_str() != #kdl_name
+                            || !cursor.entries_of(header).is_empty()
+                            || header.open_brace_after.is_some()
+                        {
+                            return Ok(false);
+                        }
+                        cursor.copy_node_verbatim(header, out)?;
+                        Ok(true)
+                    }
+                },
+                VariantKind::Fallback(_) => quote! {
+                    Self::#ident(_) => Ok(false),
+                },
             }
         })
         .collect();
@@ -328,7 +539,7 @@ pub fn generate_kdl_choice_impl(
         }
     };
 
-    let schema_impl = if include_schema {
+    let schema_impl = if include_schema && lifetime.is_none() {
         quote! {
             impl ::kdl_config::schema::KdlSchema for #enum_name {
                 fn schema_ref() -> ::kdl_config::schema::SchemaRef {
@@ -346,43 +557,171 @@ pub fn generate_kdl_choice_impl(
         quote! {}
     };
 
-    Ok(quote! {
-        #[automatically_derived]
-        impl ::kdl_config::KdlDecode for #enum_name {
-            const EXPAND_FRAGMENTS: bool = #expand_fragments;
+    let decode_impl = if let Some(lt) = lifetime {
+        let arena_parse_arms: Vec<TokenStream> = variants
+            .iter()
+            .filter_map(|variant| {
+                let ident = &variant.ident;
+                let kdl_name = &variant.kdl_name;
+                match &variant.kind {
+                    VariantKind::Newtype(ty) => Some(quote! {
+                        #kdl_name => {
+                            let payload_ctx = ctx.with_any_name();
+                            let inner = <#ty as ::kdl_config::KdlDecodeIn<#lt>>::decode_stream_in(cursor, header, &payload_ctx, arena)?;
+                            return Ok(Self::#ident(inner));
+                        }
+                    }),
+                    VariantKind::Unit => Some(quote! {
+                        #kdl_name => {
+                            let has_entries = !cursor.entries_of(header).is_empty();
+                            let has_children = cursor.consume_node_body_check_children(header)?;
+                            if has_entries || has_children {
+                                return Err(::kdl_config::KdlConfigError::custom(
+                                    #enum_name_str,
+                                    format!("choice '{}' does not accept values", #kdl_name),
+                                ));
+                            }
+                            return Ok(Self::#ident);
+                        }
+                    }),
+                    VariantKind::Fallback(_) => None,
+                }
+            })
+            .collect();
+        quote! {
+            #[automatically_derived]
+            impl<#lt> ::kdl_config::KdlDecodeIn<#lt> for #enum_name<#lt> {
+                const EXPAND_FRAGMENTS: bool = #expand_fragments;
 
-            fn accepts_node_name(name: &str) -> bool {
-                #accepts_node_name
-            }
+                fn accepts_node_name(name: &str) -> bool {
+                    #accepts_node_name
+                }
 
-            #[allow(clippy::result_large_err)]
-            fn decode(
-                node: &::kdl_config::KdlNode,
-                ctx: &::kdl_config::DecodeContext,
-            ) -> ::core::result::Result<Self, ::kdl_config::KdlConfigError> {
-                let result = (|| {
-                    use ::kdl_config::KdlNodeExt as _;
-                    let node_name = node.name_str();
-                    match node_name {
-                        #(#parse_arms)*
-                        _ => {}
-                    }
-                    #fallback_parse
+                #[allow(clippy::result_large_err)]
+                fn decode_stream_in(
+                    cursor: &mut ::kdl_config::fast_dom::StreamCursor<#lt>,
+                    header: &::kdl_config::fast_dom::StreamNodeHeader<#lt>,
+                    ctx: &::kdl_config::fast_dom::FastDecodeContext<'_>,
+                    arena: &#lt ::kdl_config::KdlArena,
+                ) -> ::core::result::Result<Self, ::kdl_config::KdlConfigError> {
+                    let result = (|| {
+                        let node_name = header.name_str();
+                        match node_name {
+                            #(#arena_parse_arms)*
+                            _ => {}
+                        }
+                        #stream_fallback_parse
 
-                    Err(::kdl_config::KdlConfigError::no_matching_choice(
-                        #enum_name_str,
-                        node_name,
-                        &[#(#valid_variant_names),*],
-                    ))
-                })();
+                        Err(::kdl_config::KdlConfigError::no_matching_choice(
+                            #enum_name_str,
+                            node_name,
+                            &[#(#valid_variant_names),*],
+                        ))
+                    })();
 
-                result.map_err(|err| {
-                    err.with_context(ctx.source, ctx.path.as_ref(), Some(node.span().offset()))
-                })
+                    result.map_err(|err| ctx.enrich_error(err, header.span_offset()))
+                }
             }
         }
+    } else {
+        quote! {
+            #[automatically_derived]
+            impl ::kdl_config::KdlDecode for #enum_name {
+                const EXPAND_FRAGMENTS: bool = #expand_fragments;
 
-        impl ::kdl_config::KdlRender for #enum_name {
+                fn accepts_node_name(name: &str) -> bool {
+                    #accepts_node_name
+                }
+
+                #[allow(clippy::result_large_err)]
+                fn decode(
+                    node: &::kdl_config::KdlNode,
+                    ctx: &::kdl_config::DecodeContext,
+                ) -> ::core::result::Result<Self, ::kdl_config::KdlConfigError> {
+                    let lazy = ::kdl_config::fast_dom::KdlLazyContext::new(ctx);
+                    Self::decode_kdl_lazy(node, &lazy)
+                }
+
+                #[allow(clippy::result_large_err)]
+                fn decode_kdl_lazy(
+                    node: &::kdl_config::KdlNode,
+                    ctx: &::kdl_config::fast_dom::KdlLazyContext<'_>,
+                ) -> ::core::result::Result<Self, ::kdl_config::KdlConfigError> {
+                    let result = (|| {
+                        use ::kdl_config::KdlNodeExt as _;
+                        let node_name = node.name_str();
+                        match node_name {
+                            #(#lazy_parse_arms)*
+                            _ => {}
+                        }
+                        #fallback_parse
+
+                        Err(::kdl_config::KdlConfigError::no_matching_choice(
+                            #enum_name_str,
+                            node_name,
+                            &[#(#valid_variant_names),*],
+                        ))
+                    })();
+
+                    result.map_err(|err| ctx.enrich_error(err, node))
+                }
+
+                #[allow(clippy::result_large_err)]
+                fn decode_fast(
+                    node: ::kdl_config::fast_dom::FastNodeRef<'_, '_>,
+                    ctx: &::kdl_config::fast_dom::FastDecodeContext<'_>,
+                ) -> ::core::result::Result<Self, ::kdl_config::KdlConfigError> {
+                    let result = (|| {
+                        let node_name = node.name_str();
+                        match node_name {
+                            #(#fast_parse_arms)*
+                            _ => {}
+                        }
+                        #fast_fallback_parse
+
+                        Err(::kdl_config::KdlConfigError::no_matching_choice(
+                            #enum_name_str,
+                            node_name,
+                            &[#(#valid_variant_names),*],
+                        ))
+                    })();
+
+                    result.map_err(|err| ctx.enrich_error(err, node.span_offset()))
+                }
+
+                const SUPPORTS_STREAM_DECODE: bool = true;
+
+                #[allow(clippy::result_large_err)]
+                fn decode_stream_body<'src>(
+                    cursor: &mut ::kdl_config::fast_dom::StreamCursor<'src>,
+                    header: &::kdl_config::fast_dom::StreamNodeHeader<'src>,
+                    ctx: &::kdl_config::fast_dom::FastDecodeContext<'_>,
+                ) -> ::core::result::Result<Self, ::kdl_config::KdlConfigError> {
+                    let result = (|| {
+                        let node_name = header.name_str();
+                        match node_name {
+                            #(#stream_parse_arms)*
+                            _ => {}
+                        }
+                        #stream_fallback_parse
+
+                        Err(::kdl_config::KdlConfigError::no_matching_choice(
+                            #enum_name_str,
+                            node_name,
+                            &[#(#valid_variant_names),*],
+                        ))
+                    })();
+
+                    result.map_err(|err| ctx.enrich_error(err, header.span_offset()))
+                }
+            }
+        }
+    };
+
+    Ok(quote! {
+        #decode_impl
+
+        impl #impl_generics ::kdl_config::KdlRender for #enum_name #ty_generics {
             fn render<W: ::std::fmt::Write>(
                 &self,
                 w: &mut W,
@@ -393,10 +732,33 @@ pub fn generate_kdl_choice_impl(
                     #(#render_arms)*
                 }
             }
+
+            fn render_node(&self, _name: &str) -> ::kdl_config::Node {
+                match self {
+                    #(#render_node_arms)*
+                }
+            }
+
+            fn render_node_in<'__kdl_a>(
+                &self,
+                arena: &'__kdl_a ::kdl_config::KdlArena,
+                _name: &'__kdl_a str,
+            ) -> ::kdl_config::ArenaNode<'__kdl_a> {
+                match self {
+                    #(#render_node_in_arms)*
+                }
+            }
+
+            #[inline]
+            fn render_size_hint(&self) -> usize {
+                match self {
+                    #(#render_size_hint_arms)*
+                }
+            }
         }
 
         #[automatically_derived]
-        impl ::kdl_config::KdlUpdate for #enum_name {
+        impl #impl_generics ::kdl_config::KdlUpdate for #enum_name #ty_generics {
             #[allow(clippy::result_large_err)]
             fn update(
                 &self,
@@ -407,6 +769,24 @@ pub fn generate_kdl_choice_impl(
                     #(#update_arms)*
                 }
                 Ok(())
+            }
+
+            const SUPPORTS_STREAM_PATCH: bool = true;
+
+            #[allow(clippy::result_large_err)]
+            fn patch_stream<'src>(
+                &self,
+                cursor: &mut ::kdl_config::fast_dom::PatchCursor<'src>,
+                header: &::kdl_config::fast_dom::PatchNodeHeader<'src>,
+                ctx: &::kdl_config::UpdateContext,
+                out: &mut ::std::string::String,
+            ) -> ::core::result::Result<bool, ::kdl_config::KdlConfigError> {
+                if ::kdl_config::uses_legacy_fragment_keywords(ctx.config) {
+                    return Ok(false);
+                }
+                match self {
+                    #(#patch_arms)*
+                }
             }
         }
         #schema_impl

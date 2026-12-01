@@ -1,6 +1,6 @@
 ---
 name: kdl-config
-description: Author, review, and explain KDL configuration and Rust derive mappings for the kdl-config crate. Use when translating Rust structs and enums into KDL, generating example KDL from types, choosing field placement, explaining derive attributes, designing canonical KDL surfaces, validating bool/conflict/render behavior, using Identifier, LenientIdentifier, or other built-in newtypes, controlling field sort order, using registries or children_map, working with selectors, fragments, merge or partial overlays, schema generation, or applying from/try_from conversions for domain newtypes and validated wrappers.
+description: Author, review, and explain KDL configuration and Rust derive mappings for the kdl-config crate. Use when translating Rust structs and enums into KDL, generating example KDL from types, choosing field placement, explaining derive attributes, designing canonical KDL surfaces, validating bool/conflict/render behavior, using Identifier, LenientIdentifier, KdlStr, ArenaIdent, or other built-in newtypes, designing arena-backed zero-copy structs with KdlArena/parse_str_in/RoundTripIn, controlling field sort order, using registries or children_map, working with selectors, fragments, merge or partial overlays, schema generation, or applying from/try_from conversions for domain newtypes and validated wrappers.
 ---
 
 # KDL Config Design
@@ -19,7 +19,8 @@ Use it to:
 - produce correct and idiomatic KDL from Rust derives,
 - explain why a field belongs in attributes, positional args, value children, or child nodes,
 - reason about booleans, conflicts, defaults, registries, selectors, fragments, rendering, and validation,
-- choose built-in newtypes (`Identifier`, `LenientIdentifier`, `Duration`, `Weight`, `PositiveCount`), field-level identifier rendering, and field ordering (`sort`),
+- choose built-in newtypes (`Identifier`, `LenientIdentifier`, `KdlStr`, `ArenaIdent`, `ArenaLenientIdent`, `Duration`, `Weight`, `PositiveCount`), field-level identifier rendering, and field ordering (`sort`),
+- decide between owned structs (`parse_str`) and arena-backed borrowed structs (`KdlArena`, `parse_str_in`, `parse_file_in`, `RoundTripIn`),
 - use `from` / `try_from` correctly for domain types,
 - keep authored KDL canonical, stable, and readable.
 
@@ -163,8 +164,8 @@ Field placement determines where a value comes from and where it should usually 
 - `children_map` → map collected from child nodes
 - `flatten` → nested fields appear on parent
 - `modifier` → capture `+`, `-`, `!`, `~`
-- `rest_attrs` → unclaimed keyed attrs as `BTreeMap<String, Value>`
-- `rest_children` → unclaimed child nodes as `Vec<KdlNode>`
+- `rest_attrs` → unclaimed keyed attrs as `BTreeMap<String, Value>` (or `&'a [(&'a str, ArenaValue<'a>)]` on arena structs)
+- `rest_children` → unclaimed child nodes as `Vec<KdlNode>` (or `&'a [ArenaNode<'a>]` on arena structs)
 
 When no explicit placement is given, use the container default placement. If that default is `exhaustive`, the crate may accept multiple shapes; still present one canonical authored shape.
 
@@ -998,6 +999,17 @@ When layered loading is in play, node prefixes matter:
 - `~` flatten / merge into target
 
 Only discuss or emit explicit modifiers when the config system is actually using merge-aware layering and overlay alone is not enough.
+
+## Arena-Backed Zero-Copy Models (`KdlArena`)
+
+`#[derive(Kdl)]`, `#[derive(KdlNode)]`, and `#[derive(KdlChoice)]` also support borrowed structs and enums carrying a single lifetime `'a`:
+
+- Replace `String` with `&'a str` (or `Cow<'a, str>`), `Identifier` with `ArenaIdent<'a>`, `LenientIdentifier` with `ArenaLenientIdent<'a>`.
+- Replace `Vec<Child>` with `&'a [ChildRef<'a>]` or `&'a mut [ChildRef<'a>]` (`&'a mut [...]` enables in-place mutation with `RoundTripIn`).
+- Replace `#[kdl(rest_attrs)] BTreeMap<String, Value>` with `&'a [(&'a str, ArenaValue<'a>)]` and `#[kdl(rest_children)] Vec<KdlNode>` with `&'a [ArenaNode<'a>]`.
+- Decode via `KdlArena::for_source(src)` + `parse_str_in(&arena, src)` (or `parse_file_in(&arena, path)`), reuse the slab via `arena.reset()`, build single-slab IR via `render_node_in(&arena, "root")`, render into reusable buffers via `to_kdl_into` / `to_kdl_document_into`, and perform format-preserving edits via `parse_str_roundtrip_in`.
+
+Choose **owned** structs when callers need `'static` ownership across threads, schema generation (`KdlSchema`), `KdlMerge`/`KdlPartial`, field/struct validation rules, `flatten`, `registry`, `children_map`, `select`, `path`, aliases, or `from`/`try_from`. Choose **arena** structs when parsing large or hot-reloaded KDL surfaces with single-digit (or zero when reused) heap allocations.
 
 ## Schema Guidance
 

@@ -97,6 +97,11 @@ impl<T: FromKdlValue> FromKdlValue for Scalar<T> {
     fn from_value(value: &KdlValue) -> Option<Self> {
         T::from_value(value).map(Self::from)
     }
+
+    #[inline]
+    fn from_fast_str(s: &str) -> Option<Self> {
+        T::from_fast_str(s).map(Self::from)
+    }
 }
 
 impl<T: Into<Value>> From<Scalar<T>> for Value {
@@ -164,6 +169,293 @@ impl<T: Clone + Into<Value>> KdlUpdate for Scalar<T> {
     }
 }
 
+const KDL_STR_INLINE_CAP: usize = 22;
+
+#[derive(Clone)]
+enum KdlStrRepr {
+    Inline {
+        len: u8,
+        buf: [u8; KDL_STR_INLINE_CAP],
+    },
+    Heap(Box<str>),
+}
+
+/// 24-byte inline-optimized UTF-8 string (same footprint as `String`).
+///
+/// Strings up to 22 UTF-8 bytes live completely inline with zero heap
+/// allocations on construction, clone, or drop; longer strings spill to `Box<str>`.
+#[derive(Clone)]
+pub struct KdlStr(KdlStrRepr);
+
+const _: () = assert!(std::mem::size_of::<KdlStr>() <= std::mem::size_of::<String>());
+
+impl KdlStr {
+    /// Construct an empty inline string without allocating.
+    #[inline]
+    pub const fn empty() -> Self {
+        Self(KdlStrRepr::Inline {
+            len: 0,
+            buf: [0u8; KDL_STR_INLINE_CAP],
+        })
+    }
+
+    /// Construct a `KdlStr` from any compatible string input.
+    #[inline]
+    pub fn new(value: impl Into<Self>) -> Self {
+        value.into()
+    }
+
+    #[inline]
+    pub fn from_str_slice(s: &str) -> Self {
+        let bytes = s.as_bytes();
+        if bytes.len() <= KDL_STR_INLINE_CAP {
+            let mut buf = [0u8; KDL_STR_INLINE_CAP];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Self(KdlStrRepr::Inline {
+                len: bytes.len() as u8,
+                buf,
+            })
+        } else {
+            Self(KdlStrRepr::Heap(Box::<str>::from(s)))
+        }
+    }
+
+    #[inline]
+    fn from_string(s: String) -> Self {
+        if s.len() <= KDL_STR_INLINE_CAP {
+            Self::from_str_slice(&s)
+        } else {
+            Self(KdlStrRepr::Heap(s.into_boxed_str()))
+        }
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        match &self.0 {
+            KdlStrRepr::Inline { len, buf } => {
+                let n = *len as usize;
+                debug_assert!(n <= KDL_STR_INLINE_CAP);
+                // SAFETY: `buf[..n]` is only ever populated from valid `&str` bytes.
+                unsafe { std::str::from_utf8_unchecked(&buf[..n]) }
+            }
+            KdlStrRepr::Heap(s) => s,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.as_str().len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.as_str().is_empty()
+    }
+
+    #[inline]
+    pub fn into_string(self) -> String {
+        match self.0 {
+            KdlStrRepr::Inline { .. } => self.as_str().to_owned(),
+            KdlStrRepr::Heap(s) => s.into_string(),
+        }
+    }
+}
+
+impl Default for KdlStr {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl fmt::Debug for KdlStr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl fmt::Display for KdlStr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::ops::Deref for KdlStr {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for KdlStr {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::borrow::Borrow<str> for KdlStr {
+    #[inline]
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl PartialEq for KdlStr {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for KdlStr {}
+
+impl PartialEq<str> for KdlStr {
+    #[inline]
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for KdlStr {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for KdlStr {
+    #[inline]
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl PartialEq<KdlStr> for &str {
+    #[inline]
+    fn eq(&self, other: &KdlStr) -> bool {
+        *self == other.as_str()
+    }
+}
+
+impl PartialEq<KdlStr> for String {
+    #[inline]
+    fn eq(&self, other: &KdlStr) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl PartialOrd for KdlStr {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for KdlStr {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl std::hash::Hash for KdlStr {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl From<&str> for KdlStr {
+    #[inline]
+    fn from(s: &str) -> Self {
+        Self::from_str_slice(s)
+    }
+}
+
+impl From<String> for KdlStr {
+    #[inline]
+    fn from(s: String) -> Self {
+        Self::from_string(s)
+    }
+}
+
+impl From<&String> for KdlStr {
+    #[inline]
+    fn from(s: &String) -> Self {
+        Self::from_str_slice(s.as_str())
+    }
+}
+
+impl From<std::borrow::Cow<'_, str>> for KdlStr {
+    #[inline]
+    fn from(s: std::borrow::Cow<'_, str>) -> Self {
+        match s {
+            std::borrow::Cow::Borrowed(b) => Self::from_str_slice(b),
+            std::borrow::Cow::Owned(o) => Self::from_string(o),
+        }
+    }
+}
+
+impl From<Box<str>> for KdlStr {
+    #[inline]
+    fn from(s: Box<str>) -> Self {
+        if s.len() <= KDL_STR_INLINE_CAP {
+            Self::from_str_slice(&s)
+        } else {
+            Self(KdlStrRepr::Heap(s))
+        }
+    }
+}
+
+impl From<KdlStr> for String {
+    #[inline]
+    fn from(s: KdlStr) -> Self {
+        s.into_string()
+    }
+}
+
+impl FromStr for KdlStr {
+    type Err = std::convert::Infallible;
+
+    #[inline]
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(Self::from_str_slice(s))
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for KdlStr {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for KdlStr {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KdlStrVisitor;
+        impl serde::de::Visitor<'_> for KdlStrVisitor {
+            type Value = KdlStr;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(KdlStr::from_str_slice(value))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(KdlStr::from_string(value))
+            }
+        }
+        deserializer.deserialize_str(KdlStrVisitor)
+    }
+}
+
 /// A validated KDL identifier that renders without quotation marks.
 ///
 /// Unlike [`String`], this type always uses bare identifier syntax when
@@ -171,7 +463,7 @@ impl<T: Clone + Into<Value>> KdlUpdate for Scalar<T> {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[cfg_attr(feature = "serde", serde(transparent))]
-pub struct Identifier(String);
+pub struct Identifier(KdlStr);
 
 /// Returned when a string cannot be represented as a bare KDL identifier.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,6 +473,10 @@ pub struct IdentifierError {
 
 impl IdentifierError {
     fn new(value: String) -> Self {
+        Self { value }
+    }
+
+    pub(crate) fn from_rejected(value: String) -> Self {
         Self { value }
     }
 
@@ -200,23 +496,34 @@ impl std::error::Error for IdentifierError {}
 
 impl Identifier {
     /// Construct an identifier, rejecting strings that would require quotes.
-    pub fn new(value: impl Into<String>) -> Result<Self, IdentifierError> {
+    #[inline]
+    pub fn new(value: impl Into<KdlStr>) -> Result<Self, IdentifierError> {
         let value = value.into();
-        if is_valid_bare_identifier(&value) {
+        if is_valid_bare_identifier(value.as_str()) {
             Ok(Self(value))
         } else {
-            Err(IdentifierError::new(value))
+            Err(IdentifierError::new(value.into_string()))
+        }
+    }
+
+    #[inline]
+    fn from_validated_str(value: &str) -> Result<Self, IdentifierError> {
+        if is_valid_bare_identifier(value) {
+            Ok(Self(KdlStr::from_str_slice(value)))
+        } else {
+            Err(IdentifierError::new(value.to_owned()))
         }
     }
 
     /// Borrow the identifier text.
+    #[inline]
     pub fn as_str(&self) -> &str {
-        &self.0
+        self.0.as_str()
     }
 
     /// Consume the newtype and return its identifier text.
     pub fn into_inner(self) -> String {
-        self.0
+        self.0.into_string()
     }
 }
 
@@ -230,7 +537,7 @@ impl FromStr for Identifier {
     type Err = IdentifierError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::new(value)
+        Self::from_validated_str(value)
     }
 }
 
@@ -246,7 +553,7 @@ impl TryFrom<&str> for Identifier {
     type Error = IdentifierError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
-        Self::new(value)
+        Self::from_validated_str(value)
     }
 }
 
@@ -267,18 +574,43 @@ impl std::ops::Deref for Identifier {
 #[cfg(feature = "serde")]
 impl<'de> serde::Deserialize<'de> for Identifier {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = <String as serde::Deserialize>::deserialize(deserializer)?;
-        Self::new(value).map_err(serde::de::Error::custom)
+        struct IdentVisitor;
+        impl serde::de::Visitor<'_> for IdentVisitor {
+            type Value = Identifier;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a bare KDL identifier string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Identifier::from_validated_str(value).map_err(E::custom)
+            }
+
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Identifier::new(value).map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_str(IdentVisitor)
     }
 }
 
 impl FromKdlValue for Identifier {
     const TYPE_NAME: &'static str = "identifier";
 
+    #[inline]
     fn from_value(value: &KdlValue) -> Option<Self> {
         match value {
-            KdlValue::String(value) => Self::new(value.clone()).ok(),
+            KdlValue::String(value) => Self::from_fast_str(value),
             _ => None,
+        }
+    }
+
+    #[inline]
+    fn from_fast_str(s: &str) -> Option<Self> {
+        if is_valid_bare_identifier(s) {
+            Some(Self(KdlStr::from_str_slice(s)))
+        } else {
+            None
         }
     }
 }
@@ -364,29 +696,45 @@ impl KdlUpdate for Identifier {
 /// Values that are not legal bare identifiers are preserved and rendered as
 /// quoted strings. Decoding accepts either representation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[cfg_attr(feature = "serde", serde(transparent))]
-pub struct LenientIdentifier(String);
+pub struct LenientIdentifier(KdlStr);
 
 impl LenientIdentifier {
     /// Construct a value without restricting its contents.
-    pub fn new(value: impl Into<String>) -> Self {
+    #[inline]
+    pub fn new(value: impl Into<KdlStr>) -> Self {
         Self(value.into())
     }
 
     /// Borrow the underlying text.
+    #[inline]
     pub fn as_str(&self) -> &str {
-        &self.0
+        self.0.as_str()
     }
 
     /// Return whether this value can be rendered without quotation marks.
+    #[inline]
     pub fn is_bare(&self) -> bool {
-        is_valid_bare_identifier(&self.0)
+        is_valid_bare_identifier(self.as_str())
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn is_bare_str(value: &str) -> bool {
+        is_valid_bare_identifier(value)
     }
 
     /// Consume the newtype and return its text.
     pub fn into_inner(self) -> String {
-        self.0
+        self.0.into_string()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for LenientIdentifier {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(LenientIdentifier(KdlStr::deserialize(deserializer)?))
     }
 }
 
@@ -400,23 +748,24 @@ impl FromStr for LenientIdentifier {
     type Err = std::convert::Infallible;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Ok(Self::new(value))
+        Ok(Self(KdlStr::from_str_slice(value)))
     }
 }
 
 impl From<String> for LenientIdentifier {
     fn from(value: String) -> Self {
-        Self::new(value)
+        Self(KdlStr::from(value))
     }
 }
 
 impl From<&str> for LenientIdentifier {
     fn from(value: &str) -> Self {
-        Self::new(value)
+        Self(KdlStr::from_str_slice(value))
     }
 }
 
 impl AsRef<str> for LenientIdentifier {
+    #[inline]
     fn as_ref(&self) -> &str {
         self.as_str()
     }
@@ -425,6 +774,7 @@ impl AsRef<str> for LenientIdentifier {
 impl std::ops::Deref for LenientIdentifier {
     type Target = str;
 
+    #[inline]
     fn deref(&self) -> &Self::Target {
         self.as_str()
     }
@@ -433,11 +783,17 @@ impl std::ops::Deref for LenientIdentifier {
 impl FromKdlValue for LenientIdentifier {
     const TYPE_NAME: &'static str = "identifier-like string";
 
+    #[inline]
     fn from_value(value: &KdlValue) -> Option<Self> {
         match value {
-            KdlValue::String(value) => Some(Self::new(value.clone())),
+            KdlValue::String(value) => Some(Self(KdlStr::from_str_slice(value))),
             _ => None,
         }
+    }
+
+    #[inline]
+    fn from_fast_str(s: &str) -> Option<Self> {
+        Some(Self(KdlStr::from_str_slice(s)))
     }
 }
 
@@ -519,7 +875,41 @@ impl KdlUpdate for LenientIdentifier {
     }
 }
 
-fn is_valid_bare_identifier(value: &str) -> bool {
+pub(crate) fn is_valid_bare_identifier(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+
+    // Fast ASCII path matching KDL v2 identifier-string grammar; fall back to
+    // `kdl::KdlIdentifier::parse` for any non-ASCII scalar so Unicode rules stay
+    // 100% identical to `kdl`.
+    let mut all_ascii = true;
+    for &b in bytes {
+        if b >= 0x7f {
+            all_ascii = false;
+            break;
+        }
+        if b <= b' '
+            || matches!(
+                b,
+                b'\\' | b'/' | b'(' | b')' | b'{' | b'}' | b';' | b'[' | b']' | b'"' | b'=' | b'#'
+            )
+        {
+            return false;
+        }
+    }
+
+    if all_ascii && !matches!(value, "true" | "false" | "null" | "inf" | "-inf" | "nan") {
+        let starts_numeric = bytes[0].is_ascii_digit()
+            || (matches!(bytes[0], b'+' | b'-')
+                && (bytes.get(1).is_some_and(u8::is_ascii_digit)
+                    || (bytes.get(1) == Some(&b'.')
+                        && bytes.get(2).is_some_and(u8::is_ascii_digit))))
+            || (bytes[0] == b'.' && bytes.get(1).is_some_and(u8::is_ascii_digit));
+        return !starts_numeric;
+    }
+
     value
         .parse::<kdl::KdlIdentifier>()
         .is_ok_and(|identifier| identifier.value() == value && identifier.repr() == Some(value))
@@ -693,11 +1083,16 @@ impl FromKdlValue for Duration {
             _ => None,
         }
     }
+
+    #[inline]
+    fn from_fast_str(s: &str) -> Option<Self> {
+        s.parse().ok()
+    }
 }
 
 impl From<Duration> for Value {
     fn from(value: Duration) -> Self {
-        Value::String(value.to_string())
+        Value::String(KdlStr::from(value.to_string()))
     }
 }
 
@@ -1198,5 +1593,41 @@ item {
     fn scalar_render_as_single_positional_value() {
         let rendered = crate::to_kdl(&ScalarString::from("hello"), "item");
         assert_eq!(rendered.trim(), r#"item "hello""#);
+    }
+
+    #[test]
+    fn bare_identifier_fast_path_matches_kdl_parser() {
+        let kdl_check = |value: &str| {
+            value
+                .parse::<kdl::KdlIdentifier>()
+                .is_ok_and(|id| id.value() == value && id.repr() == Some(value))
+        };
+
+        for b in 0u8..128u8 {
+            let s = String::from(b as char);
+            assert_eq!(
+                super::is_valid_bare_identifier(&s),
+                kdl_check(&s),
+                "mismatch for single ASCII byte 0x{b:02x} ({s:?})"
+            );
+            let prefixed = format!("a{}", b as char);
+            assert_eq!(
+                super::is_valid_bare_identifier(&prefixed),
+                kdl_check(&prefixed),
+                "mismatch for prefixed ASCII byte 0x{b:02x} ({prefixed:?})"
+            );
+        }
+
+        for sample in [
+            "", "+", "-", ".", "+a", "-a", ".a", "+.a", "-.a", "+0", "-0", ".0", "+.0", "-.0",
+            "0a", "true", "false", "null", "inf", "-inf", "nan", "True", "a,b", "foo-bar_1",
+            "$subject.hostname", "foreach!", "café",
+        ] {
+            assert_eq!(
+                super::is_valid_bare_identifier(sample),
+                kdl_check(sample),
+                "mismatch for sample {sample:?}"
+            );
+        }
     }
 }

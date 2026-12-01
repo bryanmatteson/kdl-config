@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use crate::newtypes::KdlStr;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeLocation {
     pub source: Option<PathBuf>,
@@ -43,7 +45,7 @@ pub enum Value {
     Bool(bool),
     Int(i128),
     Float(f64),
-    String(String),
+    String(KdlStr),
     /// A validated string that must render using KDL's bare identifier syntax.
     Identifier(crate::newtypes::Identifier),
     /// A string that prefers bare identifier syntax and uses quotes when needed.
@@ -53,9 +55,10 @@ pub enum Value {
 }
 
 impl From<&kdl::KdlValue> for Value {
+    #[inline]
     fn from(value: &kdl::KdlValue) -> Self {
         match value {
-            kdl::KdlValue::String(value) => Value::String(value.clone()),
+            kdl::KdlValue::String(value) => Value::String(KdlStr::from(value.as_str())),
             kdl::KdlValue::Integer(value) => Value::Int(*value),
             kdl::KdlValue::Float(value) => Value::Float(*value),
             kdl::KdlValue::Bool(value) => Value::Bool(*value),
@@ -64,15 +67,24 @@ impl From<&kdl::KdlValue> for Value {
     }
 }
 
-impl From<String> for Value {
-    fn from(value: String) -> Self {
+impl From<KdlStr> for Value {
+    #[inline]
+    fn from(value: KdlStr) -> Self {
         Value::String(value)
     }
 }
 
+impl From<String> for Value {
+    #[inline]
+    fn from(value: String) -> Self {
+        Value::String(KdlStr::from(value))
+    }
+}
+
 impl From<&str> for Value {
+    #[inline]
     fn from(value: &str) -> Self {
-        Value::String(value.to_string())
+        Value::String(KdlStr::from(value))
     }
 }
 
@@ -89,6 +101,7 @@ impl From<&std::path::Path> for Value {
 }
 
 impl From<bool> for Value {
+    #[inline]
     fn from(value: bool) -> Self {
         Value::Bool(value)
     }
@@ -98,6 +111,7 @@ macro_rules! impl_value_from_integer {
     ($($ty:ty),+ $(,)?) => {
         $(
             impl From<$ty> for Value {
+                #[inline]
                 fn from(value: $ty) -> Self {
                     Value::Int(value as i128)
                 }
@@ -109,48 +123,56 @@ macro_rules! impl_value_from_integer {
 impl_value_from_integer!(i8, i16, isize, u8, u16);
 
 impl From<i64> for Value {
+    #[inline]
     fn from(value: i64) -> Self {
         Value::Int(value as i128)
     }
 }
 
 impl From<i128> for Value {
+    #[inline]
     fn from(value: i128) -> Self {
         Value::Int(value)
     }
 }
 
 impl From<i32> for Value {
+    #[inline]
     fn from(value: i32) -> Self {
         Value::Int(value as i128)
     }
 }
 
 impl From<u64> for Value {
+    #[inline]
     fn from(value: u64) -> Self {
         Value::Int(value as i128)
     }
 }
 
 impl From<u32> for Value {
+    #[inline]
     fn from(value: u32) -> Self {
         Value::Int(value as i128)
     }
 }
 
 impl From<usize> for Value {
+    #[inline]
     fn from(value: usize) -> Self {
         Value::Int(value as i128)
     }
 }
 
 impl From<f64> for Value {
+    #[inline]
     fn from(value: f64) -> Self {
         Value::Float(value)
     }
 }
 
 impl From<f32> for Value {
+    #[inline]
     fn from(value: f32) -> Self {
         Value::Float(value as f64)
     }
@@ -199,9 +221,10 @@ impl Value {
         }
     }
 
+    #[inline]
     pub fn as_str(&self) -> Option<&str> {
         match self {
-            Value::String(s) => Some(s),
+            Value::String(s) => Some(s.as_str()),
             Value::Identifier(s) => Some(s.as_str()),
             Value::LenientIdentifier(s) => Some(s.as_str()),
             _ => None,
@@ -237,34 +260,419 @@ impl Value {
     }
 }
 
+/// Inline-first positional argument storage (0 heap allocations for 0 or 1 positional arg).
+#[derive(Debug, Clone, Default)]
+enum SmallArgs {
+    #[default]
+    Empty,
+    One(Value),
+    Many(Vec<Value>),
+}
+
+impl SmallArgs {
+    #[inline]
+    fn with_capacity(cap: usize) -> Self {
+        if cap <= 1 {
+            Self::Empty
+        } else {
+            Self::Many(Vec::with_capacity(cap))
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[Value] {
+        match self {
+            Self::Empty => &[],
+            Self::One(v) => std::slice::from_ref(v),
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    fn push(&mut self, value: Value) {
+        match std::mem::take(self) {
+            Self::Empty => *self = Self::One(value),
+            Self::One(first) => {
+                let mut v = Vec::with_capacity(4);
+                v.push(first);
+                v.push(value);
+                *self = Self::Many(v);
+            }
+            Self::Many(mut v) => {
+                v.push(value);
+                *self = Self::Many(v);
+            }
+        }
+    }
+
+    fn insert(&mut self, index: usize, value: Value) {
+        match std::mem::take(self) {
+            Self::Empty => *self = Self::One(value),
+            Self::One(first) => {
+                let mut v = Vec::with_capacity(4);
+                if index == 0 {
+                    v.push(value);
+                    v.push(first);
+                } else {
+                    v.push(first);
+                    v.push(value);
+                }
+                *self = Self::Many(v);
+            }
+            Self::Many(mut v) => {
+                let idx = index.min(v.len());
+                v.insert(idx, value);
+                *self = Self::Many(v);
+            }
+        }
+    }
+
+    fn remove(&mut self, index: usize) {
+        match self {
+            Self::Empty => {}
+            Self::One(_) => {
+                if index == 0 {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Many(v) => {
+                if index < v.len() {
+                    v.remove(index);
+                }
+            }
+        }
+    }
+
+    fn extend_from(&mut self, other: Self) {
+        match other {
+            Self::Empty => {}
+            Self::One(v) => self.push(v),
+            Self::Many(other_v) => {
+                for v in other_v {
+                    self.push(v);
+                }
+            }
+        }
+    }
+}
+
+/// Inline-first flag storage (0 heap allocations for 0, 1, or 2 flags).
+#[derive(Debug, Clone, Default)]
+enum SmallFlags {
+    #[default]
+    Empty,
+    One(KdlStr),
+    Two([KdlStr; 2]),
+    Many(Vec<KdlStr>),
+}
+
+impl SmallFlags {
+    #[inline]
+    fn with_capacity(cap: usize) -> Self {
+        if cap <= 2 {
+            Self::Empty
+        } else {
+            Self::Many(Vec::with_capacity(cap))
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[KdlStr] {
+        match self {
+            Self::Empty => &[],
+            Self::One(f) => std::slice::from_ref(f),
+            Self::Two(pair) => pair.as_slice(),
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    #[inline]
+    fn push(&mut self, flag: KdlStr) {
+        match std::mem::take(self) {
+            Self::Empty => *self = Self::One(flag),
+            Self::One(a) => *self = Self::Two([a, flag]),
+            Self::Two([a, b]) => {
+                let mut v = Vec::with_capacity(4);
+                v.push(a);
+                v.push(b);
+                v.push(flag);
+                *self = Self::Many(v);
+            }
+            Self::Many(mut v) => {
+                v.push(flag);
+                *self = Self::Many(v);
+            }
+        }
+    }
+
+    fn extend_from(&mut self, other: Self) {
+        match other {
+            Self::Empty => {}
+            Self::One(f) => self.push(f),
+            Self::Two([a, b]) => {
+                self.push(a);
+                self.push(b);
+            }
+            Self::Many(other_v) => {
+                for f in other_v {
+                    self.push(f);
+                }
+            }
+        }
+    }
+}
+
+/// Flat insertion-ordered attribute storage with 4 inline slots (0 heap allocations for 0..=4 attrs).
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
+enum SmallAttrs {
+    Inline {
+        len: u8,
+        items: [(KdlStr, Value); 4],
+    },
+    Heap(Vec<(KdlStr, Value)>),
+}
+
+impl Default for SmallAttrs {
+    #[inline]
+    fn default() -> Self {
+        Self::Inline {
+            len: 0,
+            items: [
+                (KdlStr::empty(), Value::Null),
+                (KdlStr::empty(), Value::Null),
+                (KdlStr::empty(), Value::Null),
+                (KdlStr::empty(), Value::Null),
+            ],
+        }
+    }
+}
+
+impl SmallAttrs {
+    #[inline]
+    fn with_capacity(cap: usize) -> Self {
+        if cap <= 4 {
+            Self::default()
+        } else {
+            Self::Heap(Vec::with_capacity(cap))
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[(KdlStr, Value)] {
+        match self {
+            Self::Inline { len, items } => &items[..*len as usize],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn count_key(&self, key: &str) -> usize {
+        self.as_slice()
+            .iter()
+            .filter(|(k, _)| k.as_str() == key)
+            .count()
+    }
+
+    #[inline]
+    fn push(&mut self, key: KdlStr, value: Value) {
+        match self {
+            Self::Inline { len, items } => {
+                let n = *len as usize;
+                if n < 4 {
+                    items[n] = (key, value);
+                    *len = (n + 1) as u8;
+                    return;
+                }
+                let mut vec = Vec::with_capacity(8);
+                for slot in items.iter_mut() {
+                    vec.push(std::mem::replace(slot, (KdlStr::empty(), Value::Null)));
+                }
+                vec.push((key, value));
+                *self = Self::Heap(vec);
+            }
+            Self::Heap(v) => v.push((key, value)),
+        }
+    }
+
+    fn retain_not_key(&mut self, key: &str) {
+        match self {
+            Self::Inline { len, items } => {
+                let n = *len as usize;
+                let mut write = 0usize;
+                for read in 0..n {
+                    if items[read].0.as_str() != key {
+                        if write != read {
+                            items[write] =
+                                std::mem::replace(&mut items[read], (KdlStr::empty(), Value::Null));
+                        }
+                        write += 1;
+                    } else {
+                        items[read] = (KdlStr::empty(), Value::Null);
+                    }
+                }
+                *len = write as u8;
+            }
+            Self::Heap(v) => v.retain(|(k, _)| k.as_str() != key),
+        }
+    }
+
+    fn drain_into_vec(self) -> Vec<(KdlStr, Value)> {
+        match self {
+            Self::Inline { len, mut items } => {
+                let n = len as usize;
+                let mut out = Vec::with_capacity(n);
+                for item in items.iter_mut().take(n) {
+                    out.push(std::mem::replace(item, (KdlStr::empty(), Value::Null)));
+                }
+                out
+            }
+            Self::Heap(v) => v,
+        }
+    }
+}
+
+/// Inline-first residual attribute storage (0 heap allocations for 0 or 1 extra attr).
+#[derive(Debug, Clone, Default)]
+enum SmallExtraAttrs {
+    #[default]
+    Empty,
+    One((KdlStr, Value)),
+    Many(Vec<(KdlStr, Value)>),
+}
+
+impl SmallExtraAttrs {
+    #[inline]
+    fn as_slice(&self) -> &[(KdlStr, Value)] {
+        match self {
+            Self::Empty => &[],
+            Self::One(pair) => std::slice::from_ref(pair),
+            Self::Many(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    #[inline]
+    fn push(&mut self, key: KdlStr, value: Value) {
+        match std::mem::take(self) {
+            Self::Empty => *self = Self::One((key, value)),
+            Self::One(first) => {
+                let mut v = Vec::with_capacity(4);
+                v.push(first);
+                v.push((key, value));
+                *self = Self::Many(v);
+            }
+            Self::Many(mut v) => {
+                v.push((key, value));
+                *self = Self::Many(v);
+            }
+        }
+    }
+
+    fn extend_from(&mut self, other: Self) {
+        match other {
+            Self::Empty => {}
+            Self::One((k, v)) => self.push(k, v),
+            Self::Many(other_v) => {
+                for (k, v) in other_v {
+                    self.push(k, v);
+                }
+            }
+        }
+    }
+}
+
+/// Cold representation/location metadata allocated only when a node carries raw reprs or source info.
+#[derive(Debug, Clone, Default)]
+struct NodeMeta {
+    name_repr: Option<String>,
+    location: Option<NodeLocation>,
+    path: Option<String>,
+    arg_reprs: Vec<Option<String>>,
+    attr_reprs: HashMap<KdlStr, String>,
+    attr_value_reprs: HashMap<KdlStr, Vec<Option<String>>>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Node {
-    pub name: String,
+    pub name: KdlStr,
     pub modifier: Modifier,
-    pub name_repr: Option<String>,
-    pub location: Option<NodeLocation>,
-    pub path: Option<String>,
-    args: Vec<Value>,
-    arg_reprs: Vec<Option<String>>,
-    attrs: HashMap<String, Vec<Value>>,
-    attr_order: Vec<String>,
-    attr_reprs: HashMap<String, String>,
+    args: SmallArgs,
+    attrs: SmallAttrs,
+    extra_attrs: SmallExtraAttrs,
+    flags: SmallFlags,
     children: Vec<Node>,
+    meta: Option<Box<NodeMeta>>,
     field_order: FieldOrder,
     bare_identifiers: bool,
 }
 
 impl Node {
+    #[inline]
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn named(name: impl Into<String>) -> Self {
+    #[inline]
+    pub fn named(name: impl Into<KdlStr>) -> Self {
         Self {
             name: name.into(),
             bare_identifiers: crate::render::bare_identifiers_enabled(),
             ..Default::default()
         }
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn with_capacities(
+        name: impl Into<KdlStr>,
+        modifier: Modifier,
+        field_order: FieldOrder,
+        args_cap: usize,
+        attrs_cap: usize,
+        flags_cap: usize,
+        children_cap: usize,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            modifier,
+            args: SmallArgs::with_capacity(args_cap),
+            attrs: SmallAttrs::with_capacity(attrs_cap),
+            extra_attrs: SmallExtraAttrs::Empty,
+            flags: SmallFlags::with_capacity(flags_cap),
+            children: if children_cap > 0 {
+                Vec::with_capacity(children_cap)
+            } else {
+                Vec::new()
+            },
+            meta: None,
+            field_order,
+            bare_identifiers: crate::render::bare_identifiers_enabled(),
+        }
+    }
+
+    #[inline]
+    fn meta_mut(&mut self) -> &mut NodeMeta {
+        self.meta.get_or_insert_with(|| Box::new(NodeMeta::default()))
     }
 
     pub fn with_modifier(mut self, modifier: Modifier) -> Self {
@@ -273,39 +681,37 @@ impl Node {
     }
 
     pub fn with_name_repr(mut self, repr: impl Into<String>) -> Self {
-        self.name_repr = Some(repr.into());
+        self.meta_mut().name_repr = Some(repr.into());
         self
     }
 
     pub fn with_location(mut self, location: NodeLocation) -> Self {
-        self.location = Some(location);
+        self.meta_mut().location = Some(location);
         self
     }
 
     pub fn with_path(mut self, path: impl Into<String>) -> Self {
-        self.path = Some(path.into());
+        self.meta_mut().path = Some(path.into());
         self
     }
 
     pub fn with_arg(mut self, arg: Value) -> Self {
-        self.args.push(arg);
-        self.arg_reprs.push(None);
+        self.add_arg(arg);
         self
     }
 
     pub fn with_arg_repr(mut self, arg: Value, repr: Option<String>) -> Self {
-        self.args.push(arg);
-        self.arg_reprs.push(repr);
+        self.add_arg_with_repr(arg, repr);
         self
     }
 
-    pub fn with_attr(mut self, key: impl Into<String>, value: Value) -> Self {
+    pub fn with_attr(mut self, key: impl Into<KdlStr>, value: Value) -> Self {
         self.set_attr(key, value);
         self
     }
 
-    pub fn with_attr_repr(mut self, key: impl Into<String>, repr: impl Into<String>) -> Self {
-        self.attr_reprs.insert(key.into(), repr.into());
+    pub fn with_attr_repr(mut self, key: impl Into<KdlStr>, repr: impl Into<String>) -> Self {
+        self.meta_mut().attr_reprs.insert(key.into(), repr.into());
         self
     }
 
@@ -314,14 +720,31 @@ impl Node {
         self
     }
 
+    #[inline]
     pub fn add_arg(&mut self, value: Value) {
         self.args.push(value);
-        self.arg_reprs.push(None);
+        if let Some(meta) = self.meta.as_deref_mut()
+            && !meta.arg_reprs.is_empty()
+        {
+            meta.arg_reprs.push(None);
+        }
     }
 
     pub fn add_arg_with_repr(&mut self, value: Value, repr: Option<String>) {
+        let prev_len = self.args.len();
         self.args.push(value);
-        self.arg_reprs.push(repr);
+        if repr.is_some()
+            || self
+                .meta
+                .as_deref()
+                .is_some_and(|m| !m.arg_reprs.is_empty())
+        {
+            let meta = self.meta_mut();
+            if meta.arg_reprs.len() < prev_len {
+                meta.arg_reprs.resize(prev_len, None);
+            }
+            meta.arg_reprs.push(repr);
+        }
     }
 
     pub fn insert_arg(&mut self, index: usize, value: Value) {
@@ -329,57 +752,160 @@ impl Node {
     }
 
     pub fn insert_arg_with_repr(&mut self, index: usize, value: Value, repr: Option<String>) {
-        let idx = index.min(self.args.len());
+        let prev_len = self.args.len();
+        let idx = index.min(prev_len);
         self.args.insert(idx, value);
-        self.arg_reprs.insert(idx, repr);
+        if repr.is_some()
+            || self
+                .meta
+                .as_deref()
+                .is_some_and(|m| !m.arg_reprs.is_empty())
+        {
+            let meta = self.meta_mut();
+            if meta.arg_reprs.len() < prev_len {
+                meta.arg_reprs.resize(prev_len, None);
+            }
+            meta.arg_reprs.insert(idx, repr);
+        }
     }
 
+    #[inline]
     pub fn add_child(&mut self, child: Node) {
         self.children.push(child);
     }
 
-    pub fn set_attr(&mut self, key: impl Into<String>, value: Value) {
-        let key = key.into();
-        if !self.attrs.contains_key(&key) {
-            self.attr_order.push(key.clone());
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_attr_static(&mut self, key: &'static str, value: Value) {
+        if let Some(meta) = self.meta.as_deref_mut()
+            && !meta.attr_value_reprs.is_empty()
+            && let Some(reprs) = meta.attr_value_reprs.get_mut(key)
+        {
+            reprs.push(None);
         }
-        self.attrs.entry(key).or_default().push(value);
+        self.attrs.push(KdlStr::from_str_slice(key), value);
     }
 
-    pub fn set_attr_repr(&mut self, key: impl Into<String>, repr: impl Into<String>) {
-        self.attr_reprs.insert(key.into(), repr.into());
+    #[inline]
+    pub fn set_attr(&mut self, key: impl Into<KdlStr>, value: Value) {
+        let key = key.into();
+        if let Some(meta) = self.meta.as_deref_mut()
+            && !meta.attr_value_reprs.is_empty()
+            && let Some(reprs) = meta.attr_value_reprs.get_mut(key.as_str())
+        {
+            reprs.push(None);
+        }
+        self.attrs.push(key, value);
     }
 
+    pub fn set_attr_with_repr(
+        &mut self,
+        key: impl Into<KdlStr>,
+        value: Value,
+        repr: Option<String>,
+    ) {
+        let key = key.into();
+        let prev_len = self.attrs.count_key(key.as_str());
+        self.attrs.push(key.clone(), value);
+        if repr.is_some()
+            || self
+                .meta
+                .as_deref()
+                .is_some_and(|m| m.attr_value_reprs.contains_key(key.as_str()))
+        {
+            let meta = self.meta_mut();
+            let reprs = meta
+                .attr_value_reprs
+                .entry(key)
+                .or_insert_with(|| vec![None; prev_len]);
+            reprs.push(repr);
+        }
+    }
+
+    pub fn attr_value_repr(&self, key: &str, index: usize) -> Option<&str> {
+        self.meta
+            .as_deref()?
+            .attr_value_reprs
+            .get(key)
+            .and_then(|reprs| reprs.get(index))
+            .and_then(|repr| repr.as_deref())
+    }
+
+    #[inline]
+    pub fn add_extra_attr(&mut self, key: impl Into<KdlStr>, value: Value) {
+        self.extra_attrs.push(key.into(), value);
+    }
+
+    #[inline]
+    pub fn extra_attrs(&self) -> &[(KdlStr, Value)] {
+        self.extra_attrs.as_slice()
+    }
+
+    #[inline]
+    pub fn add_flag(&mut self, flag: impl Into<KdlStr>) {
+        self.flags.push(flag.into());
+    }
+
+    #[inline]
+    pub fn flags(&self) -> &[KdlStr] {
+        self.flags.as_slice()
+    }
+
+    pub fn set_attr_repr(&mut self, key: impl Into<KdlStr>, repr: impl Into<String>) {
+        self.meta_mut().attr_reprs.insert(key.into(), repr.into());
+    }
+
+    #[inline]
     pub fn set_child(&mut self, child: Node) {
         self.children.push(child);
     }
 
+    #[inline]
     pub fn args(&self) -> &[Value] {
-        &self.args
+        self.args.as_slice()
     }
 
     pub fn arg_repr(&self, index: usize) -> Option<&str> {
-        self.arg_reprs.get(index).and_then(|repr| repr.as_deref())
+        self.meta
+            .as_deref()?
+            .arg_reprs
+            .get(index)
+            .and_then(|repr| repr.as_deref())
     }
 
-    pub fn attrs(&self) -> &HashMap<String, Vec<Value>> {
-        &self.attrs
+    /// Return all modeled attributes in flat insertion order.
+    #[inline]
+    pub fn attrs(&self) -> &[(KdlStr, Value)] {
+        self.attrs.as_slice()
     }
 
-    /// Return attributes in the node's configured rendering order.
-    pub fn ordered_attrs(&self) -> Vec<(&str, &[Value])> {
-        let mut keys: Vec<&str> = match self.field_order {
-            FieldOrder::Declaration => self.attr_order.iter().map(String::as_str).collect(),
-            FieldOrder::Canonical | FieldOrder::Lexicographical => {
-                self.attrs.keys().map(String::as_str).collect()
-            }
-        };
-        if self.field_order != FieldOrder::Declaration {
-            keys.sort_unstable();
+    /// Return attributes in the node's configured rendering order, grouping repeated
+    /// keys together in insertion order (for `Declaration`) or sorted by key.
+    pub fn ordered_attrs(&self) -> Vec<(&str, &Value)> {
+        let slice = self.attrs.as_slice();
+        if slice.is_empty() {
+            return Vec::new();
         }
-        keys.into_iter()
-            .filter_map(|key| self.attrs.get(key).map(|values| (key, values.as_slice())))
-            .collect()
+        if self.field_order == FieldOrder::Declaration {
+            let mut out: Vec<(&str, &Value)> = Vec::with_capacity(slice.len());
+            for (i, (key, _)) in slice.iter().enumerate() {
+                let k = key.as_str();
+                if slice[..i].iter().any(|(prev, _)| prev.as_str() == k) {
+                    continue;
+                }
+                for (cand_k, cand_v) in &slice[i..] {
+                    if cand_k.as_str() == k {
+                        out.push((k, cand_v));
+                    }
+                }
+            }
+            out
+        } else {
+            let mut out: Vec<(&str, &Value)> =
+                slice.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            out.sort_by(|a, b| a.0.cmp(b.0));
+            out
+        }
     }
 
     /// Set the ordering policy used when this node is rendered.
@@ -402,44 +928,77 @@ impl Node {
         self.bare_identifiers
     }
 
+    pub(crate) fn set_bare_identifiers(&mut self, bare: bool) {
+        self.bare_identifiers = bare;
+    }
+
     pub fn name_repr(&self) -> Option<&str> {
-        self.name_repr.as_deref()
+        self.meta.as_deref()?.name_repr.as_deref()
+    }
+
+    pub fn clear_name_repr(&mut self) {
+        if let Some(meta) = self.meta.as_deref_mut() {
+            meta.name_repr = None;
+        }
     }
 
     pub fn location(&self) -> Option<NodeLocation> {
-        self.location.clone()
+        self.meta.as_deref()?.location.clone()
     }
 
     pub fn path(&self) -> Option<&str> {
-        self.path.as_deref()
+        self.meta.as_deref()?.path.as_deref()
     }
 
     pub fn attr_repr(&self, key: &str) -> Option<&str> {
-        self.attr_reprs.get(key).map(|v| v.as_str())
+        self.meta
+            .as_deref()?
+            .attr_reprs
+            .get(key)
+            .map(String::as_str)
     }
 
+    #[inline]
     pub fn children(&self) -> &[Node] {
         &self.children
     }
 
-    pub fn attr_values(&self, key: &str) -> Option<&[Value]> {
-        self.attrs.get(key).map(|values| values.as_slice())
+    /// Iterate all values assigned to attribute `key` in order.
+    #[inline]
+    pub fn attr_values<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'a Value> + 'a {
+        self.attrs
+            .as_slice()
+            .iter()
+            .filter_map(move |(k, v)| (k.as_str() == key).then_some(v))
     }
 
+    /// Return whether any attribute with name `key` is present.
+    #[inline]
+    pub fn has_attr(&self, key: &str) -> bool {
+        self.attrs.as_slice().iter().any(|(k, _)| k.as_str() == key)
+    }
+
+    #[inline]
     pub fn attr(&self, key: &str) -> Option<&Value> {
-        self.attr_values(key).and_then(|values| values.first())
+        self.attrs
+            .as_slice()
+            .iter()
+            .find_map(|(k, v)| (k.as_str() == key).then_some(v))
     }
 
+    #[inline]
     pub fn arg(&self, index: usize) -> Option<&Value> {
-        self.args.get(index)
+        self.args.as_slice().get(index)
     }
 
     pub fn child(&self, name: &str) -> Option<&Node> {
-        self.children.iter().find(|c| c.name == name)
+        self.children.iter().find(|c| c.name.as_str() == name)
     }
 
     pub fn children_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Node> + 'a {
-        self.children.iter().filter(move |c| c.name == name)
+        self.children
+            .iter()
+            .filter(move |c| c.name.as_str() == name)
     }
 
     pub fn without_first_arg(&self) -> Self {
@@ -452,27 +1011,31 @@ impl Node {
         }
         let mut copy = self.clone();
         copy.args.remove(index);
-        if index < copy.arg_reprs.len() {
-            copy.arg_reprs.remove(index);
+        if let Some(meta) = copy.meta.as_deref_mut()
+            && index < meta.arg_reprs.len()
+        {
+            meta.arg_reprs.remove(index);
         }
         copy
     }
 
     pub fn without_attr(&self, key: &str) -> Self {
-        if !self.attrs.contains_key(key) {
+        if !self.has_attr(key) {
             return self.clone();
         }
         let mut copy = self.clone();
-        copy.attrs.remove(key);
-        copy.attr_order.retain(|candidate| candidate != key);
-        copy.attr_reprs.remove(key);
+        copy.attrs.retain_not_key(key);
+        if let Some(meta) = copy.meta.as_deref_mut() {
+            meta.attr_reprs.remove(key);
+            meta.attr_value_reprs.remove(key);
+        }
         copy
     }
 
     /// Remove all children with the provided name. Returns the number removed.
     pub fn remove_children_named(&mut self, name: &str) -> usize {
         let before = self.children.len();
-        self.children.retain(|c| c.name != name);
+        self.children.retain(|c| c.name.as_str() != name);
         before - self.children.len()
     }
 
@@ -512,35 +1075,100 @@ impl Node {
             other.modifier = Modifier::Inherit;
         }
 
-        if other.name_repr.is_some() {
-            self.name_repr = other.name_repr.clone();
-        }
-        if other.location.is_some() {
-            self.location = other.location;
-        }
-        if other.path.is_some() {
-            self.path = other.path.clone();
+        let mut other_meta = other.meta.take();
+        if let Some(om) = other_meta.as_deref_mut() {
+            if let Some(nr) = om.name_repr.take() {
+                self.meta_mut().name_repr = Some(nr);
+            }
+            if let Some(loc) = om.location.take() {
+                self.meta_mut().location = Some(loc);
+            }
+            if let Some(p) = om.path.take() {
+                self.meta_mut().path = Some(p);
+            }
         }
 
         if matches!(policy, MergeModifierPolicy::Preserve) {
             self.modifier = Modifier::Inherit;
         }
 
-        self.args.extend(other.args);
-        self.arg_reprs.extend(other.arg_reprs);
-
-        for key in other.attr_order {
-            if !self.attrs.contains_key(&key) {
-                self.attr_order.push(key);
+        let prev_args_len = self.args.len();
+        let added_args_len = other.args.len();
+        self.args.extend_from(other.args);
+        let other_arg_reprs = other_meta
+            .as_deref_mut()
+            .map(|m| std::mem::take(&mut m.arg_reprs))
+            .unwrap_or_default();
+        if !other_arg_reprs.is_empty()
+            || self
+                .meta
+                .as_deref()
+                .is_some_and(|m| !m.arg_reprs.is_empty())
+        {
+            let meta = self.meta_mut();
+            if meta.arg_reprs.len() < prev_args_len {
+                meta.arg_reprs.resize(prev_args_len, None);
+            }
+            if other_arg_reprs.is_empty() {
+                meta.arg_reprs.resize(prev_args_len + added_args_len, None);
+            } else {
+                meta.arg_reprs.extend(other_arg_reprs);
             }
         }
-        for (key, values) in other.attrs {
-            self.attrs.entry(key).or_default().extend(values);
+
+        let mut other_attr_value_reprs = other_meta
+            .as_deref_mut()
+            .map(|m| std::mem::take(&mut m.attr_value_reprs))
+            .unwrap_or_default();
+        let other_attrs_vec = other.attrs.drain_into_vec();
+        if !other_attrs_vec.is_empty() {
+            let mut key_order: Vec<KdlStr> = Vec::new();
+            for (k, _) in &other_attrs_vec {
+                if !key_order.iter().any(|existing| existing == k) {
+                    key_order.push(k.clone());
+                }
+            }
+            let mut prev_counts: Vec<(KdlStr, usize)> = Vec::new();
+            if !other_attr_value_reprs.is_empty()
+                || self
+                    .meta
+                    .as_deref()
+                    .is_some_and(|m| !m.attr_value_reprs.is_empty())
+            {
+                for k in &key_order {
+                    prev_counts.push((k.clone(), self.attrs.count_key(k.as_str())));
+                }
+            }
+            for (k, v) in other_attrs_vec {
+                self.attrs.push(k, v);
+            }
+            if !prev_counts.is_empty() {
+                for (k, prev_len) in prev_counts {
+                    let new_total = self.attrs.count_key(k.as_str());
+                    if let Some(other_reprs) = other_attr_value_reprs.remove(k.as_str()) {
+                        let reprs = self
+                            .meta_mut()
+                            .attr_value_reprs
+                            .entry(k)
+                            .or_insert_with(|| vec![None; prev_len]);
+                        reprs.extend(other_reprs);
+                    } else if let Some(meta) = self.meta.as_deref_mut()
+                        && let Some(reprs) = meta.attr_value_reprs.get_mut(k.as_str())
+                    {
+                        reprs.resize(new_total, None);
+                    }
+                }
+            }
         }
 
-        for (key, repr) in other.attr_reprs {
-            self.attr_reprs.insert(key, repr);
+        if let Some(om) = other_meta.as_deref_mut() {
+            for (key, repr) in om.attr_reprs.drain() {
+                self.meta_mut().attr_reprs.insert(key, repr);
+            }
         }
+
+        self.extra_attrs.extend_from(other.extra_attrs);
+        self.flags.extend_from(other.flags);
 
         for child in other.children {
             self.merge_child_by_name_with(child, policy);
@@ -551,10 +1179,10 @@ impl Node {
     pub fn merge_child_by_name_with(&mut self, mut child: Node, policy: MergeModifierPolicy) {
         match child.modifier {
             Modifier::Remove => {
-                self.remove_children_named(&child.name);
+                self.remove_children_named(child.name.as_str());
             }
             Modifier::Replace => {
-                self.remove_children_named(&child.name);
+                self.remove_children_named(child.name.as_str());
                 if matches!(policy, MergeModifierPolicy::Consume) {
                     child.modifier = Modifier::Inherit;
                 }
@@ -593,12 +1221,6 @@ impl Node {
     }
 
     /// Overlay a child node by name using layered-configuration semantics.
-    ///
-    /// Unlike [`Self::merge_child_by_name_with`], values supplied by the later
-    /// node replace earlier arguments and same-key attributes. Repeated values
-    /// within the later node are preserved. Child nodes continue to merge
-    /// recursively by name unless a modifier requests append, replace, or
-    /// removal.
     pub(crate) fn overlay_child_by_name_with(
         &mut self,
         mut child: Node,
@@ -606,10 +1228,10 @@ impl Node {
     ) {
         match child.modifier {
             Modifier::Remove => {
-                self.remove_children_named(&child.name);
+                self.remove_children_named(child.name.as_str());
             }
             Modifier::Replace => {
-                self.remove_children_named(&child.name);
+                self.remove_children_named(child.name.as_str());
                 if matches!(policy, MergeModifierPolicy::Consume) {
                     child.modifier = Modifier::Inherit;
                 }
@@ -647,14 +1269,17 @@ impl Node {
             other.modifier = Modifier::Inherit;
         }
 
-        if other.name_repr.is_some() {
-            self.name_repr = other.name_repr.take();
-        }
-        if other.location.is_some() {
-            self.location = other.location;
-        }
-        if other.path.is_some() {
-            self.path = other.path.take();
+        let mut other_meta = other.meta.take();
+        if let Some(om) = other_meta.as_deref_mut() {
+            if let Some(nr) = om.name_repr.take() {
+                self.meta_mut().name_repr = Some(nr);
+            }
+            if let Some(loc) = om.location.take() {
+                self.meta_mut().location = Some(loc);
+            }
+            if let Some(p) = om.path.take() {
+                self.meta_mut().path = Some(p);
+            }
         }
         if matches!(policy, MergeModifierPolicy::Preserve) {
             self.modifier = Modifier::Inherit;
@@ -662,19 +1287,46 @@ impl Node {
 
         if !other.args.is_empty() {
             self.args = other.args;
-            self.arg_reprs = other.arg_reprs;
-        }
-
-        for key in other.attr_order {
-            if !self.attrs.contains_key(&key) {
-                self.attr_order.push(key);
+            let other_arg_reprs = other_meta
+                .as_deref_mut()
+                .map(|m| std::mem::take(&mut m.arg_reprs))
+                .unwrap_or_default();
+            if !other_arg_reprs.is_empty() {
+                self.meta_mut().arg_reprs = other_arg_reprs;
+            } else if let Some(meta) = self.meta.as_deref_mut() {
+                meta.arg_reprs.clear();
             }
         }
-        for (key, values) in other.attrs {
-            self.attrs.insert(key, values);
+
+        let mut other_attr_value_reprs = other_meta
+            .as_deref_mut()
+            .map(|m| std::mem::take(&mut m.attr_value_reprs))
+            .unwrap_or_default();
+        let other_attrs_vec = other.attrs.drain_into_vec();
+        if !other_attrs_vec.is_empty() {
+            for (k, _) in &other_attrs_vec {
+                self.attrs.retain_not_key(k.as_str());
+                if let Some(meta) = self.meta.as_deref_mut() {
+                    meta.attr_value_reprs.remove(k.as_str());
+                }
+            }
+            for (k, v) in other_attrs_vec {
+                self.attrs.push(k, v);
+            }
+            for (k, reprs) in other_attr_value_reprs.drain() {
+                self.meta_mut().attr_value_reprs.insert(k, reprs);
+            }
         }
-        for (key, repr) in other.attr_reprs {
-            self.attr_reprs.insert(key, repr);
+        if let Some(om) = other_meta.as_deref_mut() {
+            for (key, repr) in om.attr_reprs.drain() {
+                self.meta_mut().attr_reprs.insert(key, repr);
+            }
+        }
+        if !other.extra_attrs.is_empty() {
+            self.extra_attrs = other.extra_attrs;
+        }
+        if !other.flags.is_empty() {
+            self.flags = other.flags;
         }
 
         for child in other.children {

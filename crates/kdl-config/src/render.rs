@@ -183,6 +183,62 @@ fn render_value_atom(value: &Value) -> String {
     }
 }
 
+struct StackBuf {
+    buf: [u8; 48],
+    len: usize,
+}
+
+impl StackBuf {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            buf: [0u8; 48],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        // SAFETY: only valid UTF-8 written via fmt::Write.
+        std::str::from_utf8(&self.buf[..self.len]).expect("ASCII float")
+    }
+}
+
+impl Write for StackBuf {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let bytes = s.as_bytes();
+        if self.len + bytes.len() > self.buf.len() {
+            return Err(std::fmt::Error);
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        Ok(())
+    }
+}
+
+pub(crate) fn write_float<W: Write>(w: &mut W, f: f64) -> std::fmt::Result {
+    let mut stack = StackBuf::new();
+    let res = if ((f as f32) as f64) == f {
+        write!(stack, "{}", f as f32)
+    } else {
+        write!(stack, "{f}")
+    };
+    if res.is_ok() {
+        let rendered = stack.as_str();
+        w.write_str(rendered)?;
+        if f.is_finite()
+            && !rendered.contains('.')
+            && !rendered.contains('e')
+            && !rendered.contains('E')
+        {
+            w.write_str(".0")?;
+        }
+        return Ok(());
+    }
+    let rendered = render_float(f);
+    w.write_str(&rendered)
+}
+
 fn render_float(f: f64) -> String {
     let rendered = if ((f as f32) as f64) == f {
         (f as f32).to_string()
@@ -226,7 +282,7 @@ fn value_to_kdl_atom(value: &Value) -> KdlValue {
         Value::Bool(b) => KdlValue::Bool(*b),
         Value::Int(n) => KdlValue::Integer(*n),
         Value::Float(f) => KdlValue::Float(*f),
-        Value::String(s) => KdlValue::String(s.clone()),
+        Value::String(s) => KdlValue::String(s.to_string()),
         Value::Identifier(s) => KdlValue::String(s.as_str().to_string()),
         Value::LenientIdentifier(s) => KdlValue::String(s.as_str().to_string()),
         Value::Path(p) => KdlValue::String(p.to_string_lossy().to_string()),
@@ -260,7 +316,7 @@ pub fn value_to_kdl_entry(value: &Value) -> KdlEntry {
 pub(crate) fn apply_value_repr(entry: &mut KdlEntry, value: &Value) {
     let preferred = match value {
         Value::String(value) if bare_identifiers_enabled() && is_valid_identifier(value) => {
-            Some(value.clone())
+            Some(value.to_string())
         }
         Value::String(value) => Some(escape_string(value)),
         Value::Path(value) => Some(escape_string(&value.to_string_lossy())),
@@ -415,7 +471,7 @@ impl NodeRenderer {
     }
 
     pub fn render(&self) -> String {
-        let mut result = String::new();
+        let mut result = String::with_capacity(64);
 
         let modifier = if self.modifier != Modifier::Inherit
             && (self.name_repr.is_some() || !is_valid_identifier(&self.name))
@@ -424,44 +480,90 @@ impl NodeRenderer {
         } else {
             render_modifier(self.modifier)
         };
-        let name_repr = self.name_repr.as_deref();
-        let name = format!(
-            "{}{}",
-            modifier,
-            render_node_name_with_repr(&self.name, name_repr)
-        );
-        result.push_str(&name);
+        result.push_str(modifier);
+        write_node_name_with_repr(&mut result, &self.name, self.name_repr.as_deref())
+            .expect("write to String");
 
-        let mut positional = self.positional.clone();
-        positional.sort_by_key(|(idx, _)| *idx);
-        for (_, value) in positional {
-            result.push(' ');
-            result.push_str(&value);
-        }
-
-        let mut keyed_tokens = self.keyed_tokens.clone();
-        if self.field_order != FieldOrder::Declaration {
-            keyed_tokens.sort_by(|(a, _), (b, _)| a.cmp(b));
-        }
-        for (_, token) in &keyed_tokens {
-            result.push(' ');
-            result.push_str(token);
+        if !self.positional.is_empty() {
+            if self.positional.len() == 1
+                || self.positional.windows(2).all(|w| w[0].0 <= w[1].0)
+            {
+                for (_, value) in &self.positional {
+                    result.push(' ');
+                    result.push_str(value);
+                }
+            } else {
+                let mut order: Vec<usize> = (0..self.positional.len()).collect();
+                order.sort_by_key(|&i| self.positional[i].0);
+                for i in order {
+                    result.push(' ');
+                    result.push_str(&self.positional[i].1);
+                }
+            }
         }
 
-        let mut extra_keyed_tokens = self.extra_keyed_tokens.clone();
-        extra_keyed_tokens.sort_by(|(a, _), (b, _)| a.cmp(b));
-        for (_, token) in &extra_keyed_tokens {
-            result.push(' ');
-            result.push_str(token);
+        if !self.keyed_tokens.is_empty() {
+            if self.field_order == FieldOrder::Declaration
+                || self.keyed_tokens.len() == 1
+                || self
+                    .keyed_tokens
+                    .windows(2)
+                    .all(|w| w[0].0.as_str() <= w[1].0.as_str())
+            {
+                for (_, token) in &self.keyed_tokens {
+                    result.push(' ');
+                    result.push_str(token);
+                }
+            } else {
+                let mut order: Vec<usize> = (0..self.keyed_tokens.len()).collect();
+                order.sort_by(|&a, &b| self.keyed_tokens[a].0.cmp(&self.keyed_tokens[b].0));
+                for i in order {
+                    result.push(' ');
+                    result.push_str(&self.keyed_tokens[i].1);
+                }
+            }
         }
 
-        let mut flags = self.flags.clone();
-        if self.field_order == FieldOrder::Lexicographical {
-            flags.sort();
+        if !self.extra_keyed_tokens.is_empty() {
+            if self.extra_keyed_tokens.len() == 1
+                || self
+                    .extra_keyed_tokens
+                    .windows(2)
+                    .all(|w| w[0].0.as_str() <= w[1].0.as_str())
+            {
+                for (_, token) in &self.extra_keyed_tokens {
+                    result.push(' ');
+                    result.push_str(token);
+                }
+            } else {
+                let mut order: Vec<usize> = (0..self.extra_keyed_tokens.len()).collect();
+                order.sort_by(|&a, &b| {
+                    self.extra_keyed_tokens[a].0.cmp(&self.extra_keyed_tokens[b].0)
+                });
+                for i in order {
+                    result.push(' ');
+                    result.push_str(&self.extra_keyed_tokens[i].1);
+                }
+            }
         }
-        for token in &flags {
-            result.push(' ');
-            result.push_str(token);
+
+        if !self.flags.is_empty() {
+            if self.field_order != FieldOrder::Lexicographical
+                || self.flags.len() == 1
+                || self.flags.windows(2).all(|w| w[0] <= w[1])
+            {
+                for token in &self.flags {
+                    result.push(' ');
+                    result.push_str(token);
+                }
+            } else {
+                let mut flags: Vec<&str> = self.flags.iter().map(String::as_str).collect();
+                flags.sort_unstable();
+                for token in flags {
+                    result.push(' ');
+                    result.push_str(token);
+                }
+            }
         }
 
         if !self.children.is_empty() {
@@ -482,16 +584,19 @@ impl NodeRenderer {
 
 impl crate::KdlRender for Node {
     fn render<W: std::fmt::Write>(&self, w: &mut W, name: &str, indent: usize) -> std::fmt::Result {
+        if self.bare_identifiers() && !bare_identifiers_enabled() {
+            return with_bare_identifiers(|| self.render(w, name, indent));
+        }
         write_indent(w, indent)?;
 
         let use_self_name = name == self.name;
         let (name_for_modifier, repr_for_modifier) = if use_self_name {
-            (self.name.as_str(), self.name_repr.as_deref())
+            (self.name.as_str(), self.name_repr())
         } else {
             (name, None)
         };
         let render_name = if use_self_name {
-            render_node_name_with_repr(&self.name, self.name_repr.as_deref())
+            render_node_name_with_repr(&self.name, self.name_repr())
         } else {
             render_node_name(name)
         };
@@ -510,11 +615,47 @@ impl crate::KdlRender for Node {
             }
         }
 
-        for (key, values) in self.ordered_attrs() {
+        let mut prev_key: Option<&str> = None;
+        let mut key_index: usize = 0;
+        for (key, value) in self.ordered_attrs() {
+            if prev_key == Some(key) {
+                key_index += 1;
+            } else {
+                prev_key = Some(key);
+                key_index = 0;
+            }
             let rendered_key = render_key_with_repr(key, self.attr_repr(key));
-            for value in values {
-                for rendered in render_value_tokens(value) {
-                    write!(w, " {}={}", rendered_key, rendered)?;
+            if let Some(repr) = self.attr_value_repr(key, key_index) {
+                write!(w, " {}={}", rendered_key, repr)?;
+            } else {
+                write_keyed_value_tokens(w, &rendered_key, value)?;
+            }
+        }
+
+        if !self.extra_attrs().is_empty() {
+            let mut extras: Vec<(&str, &Value)> = self
+                .extra_attrs()
+                .iter()
+                .map(|(k, v)| (k.as_str(), v))
+                .collect();
+            extras.sort_by_key(|(a, _)| *a);
+            for (key, value) in extras {
+                write_extra_attr_tokens(w, key, value)?;
+            }
+        }
+
+        if !self.flags().is_empty() {
+            if self.field_order() == FieldOrder::Lexicographical {
+                let mut flags: Vec<&str> = self.flags().iter().map(|s| s.as_str()).collect();
+                flags.sort_unstable();
+                for flag in flags {
+                    w.write_char(' ')?;
+                    write_key(w, flag)?;
+                }
+            } else {
+                for flag in self.flags() {
+                    w.write_char(' ')?;
+                    write_key(w, flag)?;
                 }
             }
         }
@@ -537,8 +678,8 @@ impl crate::KdlRender for Node {
             self.clone()
         } else {
             let mut node = self.clone();
-            node.name = name.to_string();
-            node.name_repr = None;
+            node.name = crate::KdlStr::from(name);
+            node.clear_name_repr();
             node
         }
     }
@@ -569,56 +710,472 @@ pub fn render_node(node: &Node) -> String {
     render_node_with_config(node, &crate::ParseConfig::default())
 }
 
-pub fn render_node_with_config(node: &Node, config: &crate::ParseConfig) -> String {
-    if node.bare_identifiers() && !bare_identifiers_enabled() {
-        return with_bare_identifiers(|| render_node_with_config(node, config));
+/// Emit the children of a root [`Node`] as a flat document (no wrapper).
+///
+/// Counterpart to [`crate::to_kdl_document`]: callers build the root via
+/// [`crate::KdlRender::render_node`] and this writes each child as a top-level
+/// node directly into one output buffer without re-parsing.
+pub fn render_document_children(root: &Node) -> String {
+    render_document_children_with_config(root, &crate::ParseConfig::default())
+}
+
+/// Flat document emit using the provided rendering configuration.
+pub fn render_document_children_with_config(root: &Node, config: &crate::ParseConfig) -> String {
+    let children = root.children();
+    if children.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(children.len() * 64);
+    write_document_children_with_config(&mut out, root, config).expect("write to String");
+    out
+}
+
+#[doc(hidden)]
+pub fn write_document_children_with_config<W: Write>(
+    w: &mut W,
+    root: &Node,
+    config: &crate::ParseConfig,
+) -> std::fmt::Result {
+    if root.bare_identifiers() && !bare_identifiers_enabled() {
+        return with_bare_identifiers(|| write_document_children_with_config(w, root, config));
     }
 
-    let mut renderer = NodeRenderer::new(node.name.clone(), node.modifier);
-    renderer.with_field_order(node.field_order());
+    for child in root.children() {
+        write_node_with_config(w, child, config, 0)?;
+        w.write_char('\n')?;
+    }
+    Ok(())
+}
+
+/// Direct-write helper for streaming derived struct headers.
+#[doc(hidden)]
+#[inline]
+pub fn write_node_header<W: Write>(w: &mut W, name: &str, modifier: Modifier) -> std::fmt::Result {
+    if modifier != Modifier::Inherit && is_valid_identifier(name) {
+        w.write_str(render_modifier(modifier))?;
+    }
+    write_key(w, name)
+}
+
+/// Direct-write helper for streaming a plain string value (respecting `bare_identifiers`).
+#[doc(hidden)]
+#[inline]
+pub fn write_kdl_string<W: Write>(w: &mut W, s: &str) -> std::fmt::Result {
+    if bare_identifiers_enabled() && is_valid_identifier(s) {
+        w.write_str(s)
+    } else {
+        write_escaped_string(w, s)
+    }
+}
+
+/// Direct-write helper for streaming a lenient identifier string (`#[kdl(identifier)]`).
+#[doc(hidden)]
+#[inline]
+pub fn write_kdl_lenient_str<W: Write>(w: &mut W, s: &str) -> std::fmt::Result {
+    if crate::newtypes::LenientIdentifier::is_bare_str(s) {
+        w.write_str(s)
+    } else {
+        write_kdl_string(w, s)
+    }
+}
+
+/// Direct-write helper for streaming a single positional [`Value`] (or array of atoms).
+#[doc(hidden)]
+#[inline]
+pub fn write_kdl_positional_value<W: Write>(w: &mut W, value: &Value) -> std::fmt::Result {
+    w.write_char(' ')?;
+    write_value_atom(w, value)
+}
+
+/// Direct-write helper for streaming a single value atom preceded by a space.
+#[doc(hidden)]
+#[inline]
+pub fn write_kdl_value_atom<W: Write>(w: &mut W, value: &Value) -> std::fmt::Result {
+    w.write_char(' ')?;
+    write_value_atom(w, value)
+}
+
+/// Direct-write helper for streaming a modeled keyed [`Value`] attribute.
+#[doc(hidden)]
+#[inline]
+pub fn write_kdl_keyed_atom<W: Write>(w: &mut W, key: &str, value: &Value) -> std::fmt::Result {
+    w.write_char(' ')?;
+    write_key(w, key)?;
+    w.write_char('=')?;
+    write_value_atom(w, value)
+}
+
+/// Direct-write helper for streaming a residual keyed [`Value`] attribute (expanding arrays).
+#[doc(hidden)]
+#[inline]
+pub fn write_kdl_keyed_value<W: Write>(w: &mut W, key: &str, value: &Value) -> std::fmt::Result {
+    write_extra_attr_tokens(w, key, value)
+}
+
+/// Direct-write helper for streaming a keyed string attribute without cloning.
+#[doc(hidden)]
+#[inline]
+pub fn write_kdl_keyed_string<W: Write>(w: &mut W, key: &str, s: &str) -> std::fmt::Result {
+    w.write_char(' ')?;
+    write_key(w, key)?;
+    w.write_char('=')?;
+    write_kdl_string(w, s)
+}
+
+/// Direct-write helper for streaming a keyed lenient-identifier attribute without cloning.
+#[doc(hidden)]
+#[inline]
+pub fn write_kdl_keyed_lenient_str<W: Write>(w: &mut W, key: &str, s: &str) -> std::fmt::Result {
+    w.write_char(' ')?;
+    write_key(w, key)?;
+    w.write_char('=')?;
+    write_kdl_lenient_str(w, s)
+}
+
+/// Direct-write helper for streaming a keyed pre-validated bare identifier attribute without cloning.
+#[doc(hidden)]
+#[inline]
+pub fn write_kdl_keyed_raw<W: Write>(w: &mut W, key: &str, raw: &str) -> std::fmt::Result {
+    w.write_char(' ')?;
+    write_key(w, key)?;
+    w.write_char('=')?;
+    w.write_str(raw)
+}
+
+/// Direct-write helper for streaming a presence flag token.
+#[doc(hidden)]
+#[inline]
+pub fn write_kdl_flag<W: Write>(w: &mut W, flag: &str) -> std::fmt::Result {
+    w.write_char(' ')?;
+    write_key(w, flag)
+}
+
+/// Direct-write helper for streaming a captured `KdlNode` with indentation.
+#[doc(hidden)]
+pub fn write_captured_node_indented<W: Write>(
+    w: &mut W,
+    node: &KdlNode,
+    indent: usize,
+) -> std::fmt::Result {
+    let rendered = crate::render_captured_node(node);
+    for (idx, line) in rendered.lines().enumerate() {
+        if idx > 0 {
+            w.write_char('\n')?;
+        }
+        write_indent(w, indent)?;
+        w.write_str(line)?;
+    }
+    Ok(())
+}
+
+/// Direct-write helper for streaming a scalar/vec value child node.
+#[doc(hidden)]
+pub fn write_kdl_value_child_header<W: Write>(
+    w: &mut W,
+    name: &str,
+    indent: usize,
+) -> std::fmt::Result {
+    write_indent(w, indent)?;
+    write_key(w, name)
+}
+
+/// Check whether `config` uses legacy fragment keywords (which require quoting reserved node names).
+#[doc(hidden)]
+#[inline]
+pub fn uses_legacy_fragment_keywords(config: &crate::ParseConfig) -> bool {
+    legacy_fragment_keywords_active(config)
+}
+
+pub fn render_node_with_config(node: &Node, config: &crate::ParseConfig) -> String {
+    let mut out = String::with_capacity(64);
+    write_node_with_config(&mut out, node, config, 0).expect("write to String");
+    out
+}
+
+pub(crate) fn write_escaped_string<W: Write>(w: &mut W, s: &str) -> std::fmt::Result {
+    w.write_char('"')?;
+    if s.bytes()
+        .all(|b| (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\')
+    {
+        w.write_str(s)?;
+        return w.write_char('"');
+    }
+
+    let mut start = 0usize;
+    for (idx, c) in s.char_indices() {
+        let esc = match c {
+            '"' => Some("\\\""),
+            '\\' => Some("\\\\"),
+            '\n' => Some("\\n"),
+            '\r' => Some("\\r"),
+            '\t' => Some("\\t"),
+            c if c.is_control() => None,
+            _ => continue,
+        };
+        if start < idx {
+            w.write_str(&s[start..idx])?;
+        }
+        if let Some(esc) = esc {
+            w.write_str(esc)?;
+        } else {
+            write!(w, "\\u{{{:x}}}", c as u32)?;
+        }
+        start = idx + c.len_utf8();
+    }
+    if start < s.len() {
+        w.write_str(&s[start..])?;
+    }
+    w.write_char('"')
+}
+
+fn write_key<W: Write>(w: &mut W, key: &str) -> std::fmt::Result {
+    if is_valid_identifier(key) {
+        w.write_str(key)
+    } else {
+        write_escaped_string(w, key)
+    }
+}
+
+fn write_node_name_with_repr<W: Write>(
+    w: &mut W,
+    name: &str,
+    repr: Option<&str>,
+) -> std::fmt::Result {
+    if let Some(repr) = repr {
+        w.write_str(repr)
+    } else {
+        write_key(w, name)
+    }
+}
+
+fn write_value_atom<W: Write>(w: &mut W, value: &Value) -> std::fmt::Result {
+    match value {
+        Value::Null => w.write_str("#null"),
+        Value::Bool(true) => w.write_str("#true"),
+        Value::Bool(false) => w.write_str("#false"),
+        Value::Int(n) => write!(w, "{n}"),
+        Value::Float(f) => write_float(w, *f),
+        Value::String(s) => {
+            if bare_identifiers_enabled() && is_valid_identifier(s) {
+                w.write_str(s)
+            } else {
+                write_escaped_string(w, s)
+            }
+        }
+        Value::Identifier(s) => w.write_str(s.as_str()),
+        Value::LenientIdentifier(s) => {
+            if s.is_bare() || (bare_identifiers_enabled() && is_valid_identifier(s.as_str())) {
+                w.write_str(s.as_str())
+            } else {
+                write_escaped_string(w, s.as_str())
+            }
+        }
+        Value::Path(p) => write_escaped_string(w, &p.to_string_lossy()),
+        Value::Array(arr) => {
+            for (idx, item) in arr.iter().enumerate() {
+                if idx > 0 {
+                    w.write_char(' ')?;
+                }
+                write_value_atom(w, item)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn write_arg_value_tokens<W: Write>(w: &mut W, value: &Value) -> std::fmt::Result {
+    match value {
+        Value::Array(values) => {
+            for item in values {
+                write_arg_value_tokens(w, item)?;
+            }
+            Ok(())
+        }
+        _ => {
+            w.write_char(' ')?;
+            write_value_atom(w, value)
+        }
+    }
+}
+
+fn write_keyed_value_tokens<W: Write>(
+    w: &mut W,
+    rendered_key: &str,
+    value: &Value,
+) -> std::fmt::Result {
+    match value {
+        Value::Array(values) => {
+            for item in values {
+                write_keyed_value_tokens(w, rendered_key, item)?;
+            }
+            Ok(())
+        }
+        _ => {
+            w.write_char(' ')?;
+            w.write_str(rendered_key)?;
+            w.write_char('=')?;
+            write_value_atom(w, value)
+        }
+    }
+}
+
+fn write_extra_attr_tokens<W: Write>(w: &mut W, key: &str, value: &Value) -> std::fmt::Result {
+    match value {
+        Value::Array(values) => {
+            for item in values {
+                write_extra_attr_tokens(w, key, item)?;
+            }
+            Ok(())
+        }
+        _ => {
+            w.write_char(' ')?;
+            write_key(w, key)?;
+            w.write_char('=')?;
+            write_value_atom(w, value)
+        }
+    }
+}
+
+fn write_attr_entry_tokens<W: Write>(
+    w: &mut W,
+    key: &str,
+    key_repr: Option<&str>,
+    value: &Value,
+) -> std::fmt::Result {
+    match value {
+        Value::Array(values) => {
+            for item in values {
+                write_attr_entry_tokens(w, key, key_repr, item)?;
+            }
+            Ok(())
+        }
+        _ => {
+            w.write_char(' ')?;
+            if let Some(repr) = key_repr {
+                w.write_str(repr)?;
+            } else {
+                write_key(w, key)?;
+            }
+            w.write_char('=')?;
+            write_value_atom(w, value)
+        }
+    }
+}
+
+pub(crate) fn write_node_with_config<W: Write>(
+    w: &mut W,
+    node: &Node,
+    config: &crate::ParseConfig,
+    indent: usize,
+) -> std::fmt::Result {
+    if node.bare_identifiers() && !bare_identifiers_enabled() {
+        return with_bare_identifiers(|| write_node_with_config(w, node, config, indent));
+    }
+
+    write_indent(w, indent)?;
+
     let legacy_reserved = legacy_fragment_keywords_active(config)
         && crate::fragments::is_fragment_directive_name(&node.name);
-    let name_repr = if legacy_reserved {
-        node.name_repr()
-            .filter(|repr| {
-                let repr = repr.trim();
-                repr.starts_with('"') || repr.starts_with('#') || repr.starts_with('r')
-            })
-            .map(str::to_string)
-            .or_else(|| Some(escape_string(&node.name)))
+    let owned_escaped_name;
+    let name_repr: Option<&str> = if legacy_reserved {
+        match node.name_repr().filter(|repr| {
+            let repr = repr.trim();
+            repr.starts_with('"') || repr.starts_with('#') || repr.starts_with('r')
+        }) {
+            Some(repr) => Some(repr),
+            None => {
+                owned_escaped_name = escape_string(&node.name);
+                Some(owned_escaped_name.as_str())
+            }
+        }
     } else {
-        node.name_repr().map(str::to_string)
+        node.name_repr()
     };
-    renderer.with_name_repr(name_repr);
 
-    let mut pos = 0usize;
+    let modifier = if node.modifier != Modifier::Inherit
+        && (name_repr.is_some() || !is_valid_identifier(&node.name))
+    {
+        ""
+    } else {
+        render_modifier(node.modifier)
+    };
+    w.write_str(modifier)?;
+    write_node_name_with_repr(w, &node.name, name_repr)?;
+
     for (idx, value) in node.args().iter().enumerate() {
-        let repr = node.arg_repr(idx);
-        if let Some(repr) = repr {
-            renderer.positional_raw(pos, repr.to_string());
-            pos += 1;
+        if let Some(repr) = node.arg_repr(idx) {
+            w.write_char(' ')?;
+            w.write_str(repr)?;
         } else {
-            for rendered in render_value_tokens(value) {
-                renderer.positional_raw(pos, rendered);
-                pos += 1;
+            write_arg_value_tokens(w, value)?;
+        }
+    }
+
+    if !node.attrs().is_empty() {
+        let mut prev_key: Option<&str> = None;
+        let mut key_index: usize = 0;
+        for (key, value) in node.ordered_attrs() {
+            if prev_key == Some(key) {
+                key_index += 1;
+            } else {
+                prev_key = Some(key);
+                key_index = 0;
+            }
+            let key_repr = node.attr_repr(key);
+            if let Some(value_repr) = node.attr_value_repr(key, key_index) {
+                w.write_char(' ')?;
+                if let Some(repr) = key_repr {
+                    w.write_str(repr)?;
+                } else {
+                    write_key(w, key)?;
+                }
+                w.write_char('=')?;
+                w.write_str(value_repr)?;
+            } else {
+                write_attr_entry_tokens(w, key, key_repr, value)?;
             }
         }
     }
 
-    for (key, values) in node.ordered_attrs() {
-        let key_repr = node.attr_repr(key);
-        for value in values {
-            for rendered in render_value_tokens(value) {
-                renderer.keyed_raw_with_repr(key, key_repr, rendered);
+    if !node.extra_attrs().is_empty() {
+        let mut extras: Vec<(&str, &Value)> = node
+            .extra_attrs()
+            .iter()
+            .map(|(k, v)| (k.as_str(), v))
+            .collect();
+        extras.sort_by_key(|(a, _)| *a);
+        for (key, value) in extras {
+            write_extra_attr_tokens(w, key, value)?;
+        }
+    }
+
+    if !node.flags().is_empty() {
+        if node.field_order() == FieldOrder::Lexicographical {
+            let mut flags: Vec<&str> = node.flags().iter().map(|s| s.as_str()).collect();
+            flags.sort_unstable();
+            for flag in flags {
+                w.write_char(' ')?;
+                write_key(w, flag)?;
+            }
+        } else {
+            for flag in node.flags() {
+                w.write_char(' ')?;
+                write_key(w, flag)?;
             }
         }
     }
 
-    for child in node.children() {
-        renderer.child(render_node_with_config(child, config));
+    if !node.children().is_empty() {
+        w.write_str(" {\n")?;
+        for child in node.children() {
+            write_node_with_config(w, child, config, indent + 1)?;
+            w.write_char('\n')?;
+        }
+        write_indent(w, indent)?;
+        w.write_char('}')?;
     }
 
-    renderer.render()
+    Ok(())
 }
 
 fn legacy_fragment_keywords_active(config: &crate::ParseConfig) -> bool {
@@ -630,8 +1187,7 @@ pub fn render_flatten<T: crate::KdlRender>(value: &T, name: &str) -> Node {
 }
 
 pub fn render_child_node<T: crate::KdlRender>(value: &T, name: &str) -> Node {
-    let rendered = crate::to_kdl(value, name);
-    crate::parse_node(&rendered).expect("rendered node is invalid KDL")
+    value.render_node(name)
 }
 
 pub fn insert_arg(rendered: &str, arg: &str) -> String {

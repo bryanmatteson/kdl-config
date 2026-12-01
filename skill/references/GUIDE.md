@@ -4,14 +4,14 @@
 
 `kdl-config` maps Rust structs and enums to [KDL](https://kdl.dev) configuration documents via derive macros. It provides:
 
-- **Decoding** — parse KDL text into typed Rust values (`KdlDecode`)
-- **Rendering** — produce canonical KDL from Rust values (`KdlRender`)
-- **Round-trip updates** — modify existing KDL ASTs in-place, preserving formatting and comments (`KdlUpdate`)
+- **Decoding** — parse KDL text into owned (`KdlDecode`) or arena-backed borrowed (`KdlDecodeIn<'a>`) Rust values
+- **Rendering** — produce canonical KDL text (`KdlRender`, `to_kdl`, `to_kdl_into`) or IR (`render_node`, `render_node_in`)
+- **Round-trip updates** — modify existing KDL in-place while preserving formatting and comments (`KdlUpdate`, `RoundTripAst`, `RoundTripIn`)
 - **Schema generation** — derive structural schemas for tooling (`KdlSchema`)
 - **Deep merging** — layer configs with per-field merge policies (`DeepMerge`)
 - **Partial overlays** — apply sparse option-wrapped configs onto base configs (`PartialConfig<T>`)
 - **Validation** — declarative field, collection, cross-field, and struct-level constraints
-- **Built-in newtypes** — `Identifier`, `LenientIdentifier`, `Duration`, `Weight`, `PositiveCount`, `Scalar<T>`
+- **Built-in newtypes** — `Identifier`, `LenientIdentifier`, `KdlStr`, `ArenaIdent<'a>`, `ArenaLenientIdent<'a>`, `Duration`, `Weight`, `PositiveCount`, `Scalar<T>`
 - **Field ordering** — `sort = "canonical" | "declaration" | "lexicographical"` for canonical dumps
 - **Fragments** — reusable KDL template blocks expanded before typed parsing
 - **Layered loading** — stack multiple config files with recursive overlays and merge modifiers (`+`, `-`, `!`, `~`)
@@ -1157,6 +1157,56 @@ config mode=fast-mode
 ```
 
 Integer fields may use `i8`, `i16`, `isize`, `u8`, and `u16` directly; `u128` is unsupported.
+
+---
+
+## Arena-Backed Decoding & Single-Digit Allocations
+
+When parsing large KDL documents, hot-reloading configs in a loop, or running format-preserving edits with minimal allocator pressure, derive `Kdl` / `KdlNode` / `KdlChoice` on structs carrying a lifetime `'a` and decode into a `KdlArena`:
+
+```rust
+use kdl_config::{ArenaIdent, Kdl, KdlArena, parse_str_in, parse_str_roundtrip_in};
+
+#[derive(Debug, Kdl)]
+#[kdl(node = "server", bare_identifiers)]
+struct ServerRef<'a> {
+    #[kdl(positional = 0)]
+    name: ArenaIdent<'a>,
+    #[kdl(attr)]
+    host: &'a str,
+    #[kdl(children, name = "route")]
+    routes: &'a mut [RouteRef<'a>],
+}
+
+#[derive(Debug, Kdl)]
+#[kdl(node = "route")]
+struct RouteRef<'a> {
+    #[kdl(positional = 0)]
+    path: &'a str,
+}
+
+let src = r#"server api host=localhost { route "/health" }"#;
+let mut arena = KdlArena::for_source(src);
+let server: ServerRef<'_> = parse_str_in(&arena, src).unwrap();
+assert_eq!(server.routes[0].path, "/health");
+
+// Format-preserving edit in place (0 extra allocs when reusing arena + buffer):
+let mut rt = parse_str_roundtrip_in::<ServerRef<'_>>(&arena, src).unwrap();
+rt.value_mut().routes[0].path = "/ready";
+let mut out = String::with_capacity(src.len() + 32);
+rt.to_kdl_into(&mut out).unwrap();
+
+// Reuse the arena slab across parses:
+drop((server, rt));
+arena.reset();
+```
+
+Use `parse_file_in(&arena, path)` to load directly from disk into `arena` without holding a separate source `String`, and `value.render_node_in(&arena, "server")` to build an `ArenaNode<'_>` IR tree in a single slab (supported on both owned and borrowed structs).
+
+### Choosing Owned vs. Arena Models
+
+- **Use owned structs** (`String`, `Vec<T>`, `parse_str`) by default — especially when configs are stored `'static` across threads or need `KdlSchema`, `#[kdl(validate(...))]`, `KdlMerge`/`KdlPartial`, `flatten`, `registry`, `children_map`, `select`, `path`, aliases, or `from`/`try_from`.
+- **Use arena structs** (`&'a str`, `ArenaIdent<'a>`, `&'a mut [T]`, `parse_str_in`) when parsing large or frequently reloaded KDL trees where single-digit (or zero reused) heap allocations matter.
 
 ---
 

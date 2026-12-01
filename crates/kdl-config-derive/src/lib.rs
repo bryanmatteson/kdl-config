@@ -19,18 +19,24 @@ use proc_macro::TokenStream;
 use syn::{Data, DeriveInput, Fields, parse_macro_input};
 
 use attrs::{FieldInfo, FieldKind, field_kind, parse_struct_attrs};
-use parse_gen::{generate_field_parser, generate_parse_impl, generate_struct_overrides};
+use parse_gen::{
+    generate_arena_parse_impl, generate_field_parser, generate_parse_impl,
+    generate_struct_overrides,
+};
 use render_gen::{FieldAccessor, generate_render_impl, render_body_with_accessor};
 
 #[proc_macro_derive(KdlNode, attributes(kdl))]
 pub fn derive_kdl_node(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
+    let has_lifetime = input.generics.lifetimes().next().is_some();
     match derive_kdl_node_impl(&input) {
         Ok(mut tokens) => {
-            // Always generate KdlSchema so nested types satisfy trait bounds
-            match schema_gen::generate_schema_impl(&input) {
-                Ok(schema_tokens) => tokens.extend(schema_tokens),
-                Err(err) => return err.to_compile_error().into(),
+            if !has_lifetime {
+                // Always generate KdlSchema for owned types so nested types satisfy trait bounds
+                match schema_gen::generate_schema_impl(&input) {
+                    Ok(schema_tokens) => tokens.extend(schema_tokens),
+                    Err(err) => return err.to_compile_error().into(),
+                }
             }
             tokens.into()
         }
@@ -40,6 +46,7 @@ pub fn derive_kdl_node(input: TokenStream) -> TokenStream {
 
 fn derive_kdl_node_impl(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let struct_name = &input.ident;
+    let lifetime = input.generics.lifetimes().next().map(|l| &l.lifetime);
 
     match &input.data {
         Data::Struct(data) => {
@@ -87,17 +94,29 @@ fn derive_kdl_node_impl(input: &DeriveInput) -> syn::Result<proc_macro2::TokenSt
                         ));
                     }
 
-                    let parse_impl = generate_parse_impl(
-                        struct_name,
-                        &struct_attrs,
-                        &field_infos,
-                        &skipped_fields,
-                        &skipped_infos,
-                    );
+                    let parse_impl = if let Some(lt) = lifetime {
+                        generate_arena_parse_impl(
+                            struct_name,
+                            lt,
+                            &struct_attrs,
+                            &field_infos,
+                            &skipped_fields,
+                            &skipped_infos,
+                        )
+                    } else {
+                        generate_parse_impl(
+                            struct_name,
+                            &struct_attrs,
+                            &field_infos,
+                            &skipped_fields,
+                            &skipped_infos,
+                        )
+                    };
                     let render_impl =
-                        generate_render_impl(struct_name, &struct_attrs, &field_infos);
+                        generate_render_impl(struct_name, lifetime, &struct_attrs, &field_infos);
                     let update_impl = update_gen::generate_update_impl(
                         struct_name,
+                        lifetime,
                         &struct_attrs,
                         &field_infos,
                         FieldAccessor::for_self,
@@ -191,8 +210,17 @@ fn derive_kdl_node_impl(input: &DeriveInput) -> syn::Result<proc_macro2::TokenSt
                                 fn render<W: ::std::fmt::Write>(&self, w: &mut W, name: &str, indent: usize) -> ::std::fmt::Result {
                                     #(#binding_defs)*
                                     let rendered = #render_body;
-                                    ::kdl_config::write_indent(w, indent)?;
-                                    w.write_str(&rendered)?;
+                                    if indent == 0 {
+                                        w.write_str(&rendered)?;
+                                    } else {
+                                        for (line_idx, line) in rendered.lines().enumerate() {
+                                            if line_idx > 0 {
+                                                w.write_char('\n')?;
+                                            }
+                                            ::kdl_config::write_indent(w, indent)?;
+                                            w.write_str(line)?;
+                                        }
+                                    }
                                     Ok(())
                                 }
                             }
@@ -213,6 +241,7 @@ fn derive_kdl_node_impl(input: &DeriveInput) -> syn::Result<proc_macro2::TokenSt
                         let prelude = quote::quote! { #(#binding_defs)* };
                         update_gen::generate_update_impl(
                             struct_name,
+                            None,
                             &struct_attrs,
                             &field_infos,
                             FieldAccessor::binding,

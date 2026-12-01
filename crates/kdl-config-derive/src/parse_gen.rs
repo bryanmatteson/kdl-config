@@ -7,7 +7,7 @@ use crate::attrs::{
     BoolMode, ChildrenMapKind, CollectionMode, ConflictPolicy, DefaultLiteral, DefaultPlacement,
     DefaultSpec, FieldInfo, FieldKind, FlagStyle, InjectOpt, SelectorAst, StructAttrs,
     ValidationRule, extract_children_map_types, extract_hashmap_types, extract_inner_type,
-    field_kind, is_bool_type, is_numeric_type, is_string_type,
+    field_kind, is_bool_type, is_borrowed_str_type, is_numeric_type, is_string_type,
 };
 
 pub fn generate_parse_impl(
@@ -211,11 +211,11 @@ pub fn generate_parse_impl(
             .iter()
             .map(|(alias, key)| quote! { (#alias, #key) });
         quote! {
-            let __kdl_alias_node = ::kdl_config::helpers::canonicalize_node_aliases(
+            let __kdl_alias_node = ::kdl_config::helpers::canonicalize_node_aliases_cow(
                 node,
                 &[#(#aliases),*],
             );
-            let node = &__kdl_alias_node;
+            let node: &::kdl_config::KdlNode = __kdl_alias_node.as_ref();
         }
     };
 
@@ -223,6 +223,39 @@ pub fn generate_parse_impl(
     let struct_validations = generate_struct_validations(struct_attrs, &struct_name_str);
     let post_decode = generate_post_decode_hook(struct_attrs, &struct_name_str);
     let expand_fragments = struct_attrs.fragments.unwrap_or(true);
+
+    let fast_decode_methods = try_generate_fast_decode_pair(
+        struct_attrs,
+        &struct_name_str,
+        expected_node_name.as_deref(),
+        fields,
+        skipped_fields,
+        skipped_infos,
+        &valid_attr_keys,
+        &valid_child_names,
+        &post_decode,
+    );
+
+    if let Some((decode_fast_fn, decode_lazy_fn, decode_stream_fn)) = fast_decode_methods {
+        return quote! {
+            #[automatically_derived]
+            impl ::kdl_config::KdlDecode for #struct_name {
+                const EXPAND_FRAGMENTS: bool = #expand_fragments;
+
+                #accepts_node_name
+
+                #[allow(clippy::result_large_err)]
+                fn decode(node: &::kdl_config::KdlNode, ctx: &::kdl_config::DecodeContext) -> ::core::result::Result<Self, ::kdl_config::KdlConfigError> {
+                    let lazy = ::kdl_config::fast_dom::KdlLazyContext::new(ctx);
+                    Self::decode_kdl_lazy(node, &lazy)
+                }
+
+                #decode_fast_fn
+                #decode_lazy_fn
+                #decode_stream_fn
+            }
+        };
+    }
 
     quote! {
         #[automatically_derived]
@@ -273,6 +306,2529 @@ pub fn generate_parse_impl(
                 })
             }
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_generate_fast_decode_pair(
+    struct_attrs: &StructAttrs,
+    struct_name_str: &str,
+    expected_node_name: Option<&str>,
+    fields: &[FieldInfo],
+    skipped_fields: &[Ident],
+    skipped_infos: &[FieldInfo],
+    valid_attr_keys: &[String],
+    valid_child_names: &[String],
+    post_decode: &TokenStream,
+) -> Option<(TokenStream, TokenStream, TokenStream)> {
+    let fast_fn = try_generate_fast_decode_for(
+        struct_attrs,
+        struct_name_str,
+        expected_node_name,
+        fields,
+        skipped_fields,
+        skipped_infos,
+        valid_attr_keys,
+        valid_child_names,
+        post_decode,
+        false,
+    )?;
+    let lazy_fn = try_generate_fast_decode_for(
+        struct_attrs,
+        struct_name_str,
+        expected_node_name,
+        fields,
+        skipped_fields,
+        skipped_infos,
+        valid_attr_keys,
+        valid_child_names,
+        post_decode,
+        true,
+    )?;
+    let stream_fn = try_generate_stream_decode(
+        struct_attrs,
+        struct_name_str,
+        expected_node_name,
+        fields,
+        skipped_fields,
+        skipped_infos,
+        valid_attr_keys,
+        valid_child_names,
+        post_decode,
+        None,
+    )
+    .unwrap_or_default();
+    Some((fast_fn, lazy_fn, stream_fn))
+}
+
+/// Generate `impl<'a> KdlDecodeIn<'a> for Struct<'a>` for arena-backed borrowed structs.
+pub fn generate_arena_parse_impl(
+    struct_name: &Ident,
+    lifetime: &syn::Lifetime,
+    struct_attrs: &StructAttrs,
+    fields: &[FieldInfo],
+    skipped_fields: &[Ident],
+    skipped_infos: &[FieldInfo],
+) -> TokenStream {
+    let struct_name_str = struct_name.to_string();
+    let expected_node_name = struct_attrs.resolved_node_name(&struct_name_str);
+    let expand_fragments = struct_attrs.fragments.unwrap_or(true);
+    let accepts_node_name = if let Some(ref node_name) = expected_node_name {
+        quote! {
+            fn accepts_node_name(name: &str) -> bool {
+                name == #node_name
+            }
+        }
+    } else {
+        quote! {}
+    };
+
+    let mut valid_attr_keys: Vec<String> = fields
+        .iter()
+        .filter(|f| !f.is_skipped && !f.rest_attrs && !f.rest_children)
+        .filter(|f| matches!(field_kind(f), FieldKind::ValueScalar | FieldKind::ValueVec))
+        .flat_map(|f| std::iter::once(f.kdl_key.clone()).chain(f.kdl_aliases.iter().cloned()))
+        .collect();
+    valid_attr_keys.sort();
+    valid_attr_keys.dedup();
+    let valid_child_names: Vec<String> = fields
+        .iter()
+        .filter(|f| !f.is_skipped && !f.rest_attrs && !f.rest_children)
+        .filter(|f| {
+            matches!(
+                field_kind(f),
+                FieldKind::Node | FieldKind::NodeVec | FieldKind::Flatten | FieldKind::Collection
+            )
+        })
+        .flat_map(|f| std::iter::once(f.kdl_key.clone()).chain(f.kdl_aliases.iter().cloned()))
+        .collect();
+
+    let post_decode = generate_post_decode_hook(struct_attrs, &struct_name_str);
+
+    let Some(decode_method) = try_generate_stream_decode(
+        struct_attrs,
+        &struct_name_str,
+        expected_node_name.as_deref(),
+        fields,
+        skipped_fields,
+        skipped_infos,
+        &valid_attr_keys,
+        &valid_child_names,
+        &post_decode,
+        Some(lifetime),
+    ) else {
+        return quote! {
+            compile_error!("borrowed lifetime KdlNode structs currently require streaming-compatible fields (no flatten, registry, path, select, aliases, from/try_from, or field validations)");
+        };
+    };
+
+    quote! {
+        #[automatically_derived]
+        impl<#lifetime> ::kdl_config::KdlDecodeIn<#lifetime> for #struct_name<#lifetime> {
+            const EXPAND_FRAGMENTS: bool = #expand_fragments;
+
+            #accepts_node_name
+
+            #decode_method
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_generate_fast_decode_for(
+    struct_attrs: &StructAttrs,
+    struct_name_str: &str,
+    expected_node_name: Option<&str>,
+    fields: &[FieldInfo],
+    skipped_fields: &[Ident],
+    skipped_infos: &[FieldInfo],
+    valid_attr_keys: &[String],
+    valid_child_names: &[String],
+    post_decode: &TokenStream,
+    kdl_node_mode: bool,
+) -> Option<TokenStream> {
+    if !skipped_infos.is_empty() || !struct_attrs.validations.is_empty() {
+        return None;
+    }
+
+    for f in fields {
+        if f.is_skipped || f.rest_attrs || f.rest_children {
+            continue;
+        }
+        if f.flatten
+            || f.collection.is_some()
+            || f.select.is_some()
+            || f.path.is_some()
+            || f.tag_attr.is_some()
+            || !f.hoist_attrs.is_empty()
+            || f.placement.positional_list
+            || !f.kdl_aliases.is_empty()
+            || f.from_type.is_some()
+            || !f.schema.validations.is_empty()
+        {
+            return None;
+        }
+        if matches!(
+            field_kind(f),
+            FieldKind::ValueVec | FieldKind::Flatten | FieldKind::Collection
+        ) {
+            return None;
+        }
+    }
+
+    // Partition active fields.
+    let mut modifier_fields: Vec<&FieldInfo> = Vec::new();
+    let mut scalar_fields: Vec<&FieldInfo> = Vec::new();
+    let mut named_child_fields: Vec<&FieldInfo> = Vec::new();
+    let mut named_children_fields: Vec<&FieldInfo> = Vec::new();
+    let mut children_any_fields: Vec<&FieldInfo> = Vec::new();
+    let mut rest_attrs_fields: Vec<&FieldInfo> = Vec::new();
+    let mut rest_children_fields: Vec<&FieldInfo> = Vec::new();
+
+    for f in fields {
+        if f.is_skipped {
+            continue;
+        }
+        if f.rest_attrs {
+            rest_attrs_fields.push(f);
+            continue;
+        }
+        if f.rest_children {
+            rest_children_fields.push(f);
+            continue;
+        }
+        match field_kind(f) {
+            FieldKind::Modifier => modifier_fields.push(f),
+            FieldKind::ValueScalar => scalar_fields.push(f),
+            FieldKind::Node => {
+                if f.placement.children_any {
+                    children_any_fields.push(f);
+                } else {
+                    named_child_fields.push(f);
+                }
+            }
+            FieldKind::NodeVec => {
+                if f.placement.children_any || !(f.placement.child || f.placement.children) {
+                    children_any_fields.push(f);
+                } else {
+                    named_children_fields.push(f);
+                }
+            }
+            FieldKind::ValueVec | FieldKind::Flatten | FieldKind::Collection => unreachable!(),
+        }
+    }
+
+    // Bail out if a named child field shares a kdl_key with a value-capable scalar field or
+    // another named child field (rare edge case, fall back to standard decode).
+    let mut child_match_keys = std::collections::HashSet::<&str>::new();
+    for f in &named_child_fields {
+        if !child_match_keys.insert(f.kdl_key.as_str()) {
+            return None;
+        }
+    }
+    for f in &named_children_fields {
+        if !child_match_keys.insert(f.kdl_key.as_str()) {
+            return None;
+        }
+    }
+    let mut value_capable_scalars: Vec<&FieldInfo> = Vec::new();
+    for f in &scalar_fields {
+        let allow_attr_keyed =
+            f.placement.keyed || (f.placement.attr && f.placement.flag.is_none());
+        let allow_flags = f.placement.flag.is_some() || (f.placement.attr && !f.placement.keyed);
+        let has_placement =
+            allow_attr_keyed || f.placement.value || f.placement.positional.is_some() || allow_flags;
+        let can_be_value_child = f.placement.value || !has_placement;
+        if can_be_value_child {
+            if !child_match_keys.insert(f.kdl_key.as_str()) {
+                return None;
+            }
+            value_capable_scalars.push(f);
+        }
+    }
+
+    let convert_fn = if kdl_node_mode {
+        quote! { ::kdl_config::convert_value_checked }
+    } else {
+        quote! { ::kdl_config::convert_fast_value_checked }
+    };
+    let bool_val_ctor = if kdl_node_mode {
+        quote! { ::kdl_config::KdlValue::Bool }
+    } else {
+        quote! { ::kdl_config::fast_dom::FastValue::Bool }
+    };
+    let claim_attr_on_fn = if kdl_node_mode {
+        quote! { ::kdl_config::fast_dom::kdl_claim_attr_on }
+    } else {
+        quote! { ::kdl_config::fast_dom::fast_claim_attr_on }
+    };
+    let parent_frame_expr = if kdl_node_mode {
+        quote! { ctx.frame }
+    } else {
+        quote! { ctx.path }
+    };
+    let child_decode_method = if kdl_node_mode {
+        quote! { decode_kdl_lazy }
+    } else {
+        quote! { decode_fast }
+    };
+    let child_span_expr = if kdl_node_mode {
+        quote! { __child }
+    } else {
+        quote! { __child.span_offset() }
+    };
+    let child_count_expr = if kdl_node_mode {
+        quote! { __kdl_children_slice.len() }
+    } else {
+        quote! { node.child_count() }
+    };
+    let has_children_expr = if kdl_node_mode {
+        quote! { !__kdl_children_slice.is_empty() }
+    } else {
+        quote! { node.has_children() }
+    };
+
+    let validate_name = if let Some(node_name) = expected_node_name {
+        quote! {
+            if !ctx.allow_any_name && node.name_str() != #node_name {
+                return Err(::kdl_config::KdlConfigError::node_name_mismatch(
+                    #struct_name_str,
+                    #node_name,
+                    node.name_str(),
+                ));
+            }
+        }
+    } else {
+        quote! {}
+    };
+
+    let struct_overrides = generate_struct_overrides(struct_attrs);
+    let modifier_stmts: Vec<TokenStream> = modifier_fields
+        .iter()
+        .map(|f| generate_modifier_parser(f))
+        .collect();
+
+    // Setup per-scalar accumulators and resolved configs.
+    let mut scalar_setup = Vec::new();
+    let mut keyed_arms = Vec::new();
+    let mut positional_arms = Vec::new();
+    let mut flag_feeds = Vec::new();
+    let mut flag_finishes = Vec::new();
+    let mut scalar_finalizers = Vec::new();
+    let mut has_any_flag_field = false;
+    let mut has_any_positional_field = false;
+
+    for f in &scalar_fields {
+        let ident = &f.ident;
+        let field_name = ident.to_string();
+        let kdl_key = &f.kdl_key;
+        let ty = &f.ty;
+        let value_ty = if f.is_optional {
+            f.inner_type().unwrap()
+        } else {
+            ty
+        };
+        let is_bool = f.is_bool;
+        let allow_attr_keyed =
+            f.placement.keyed || (f.placement.attr && f.placement.flag.is_none());
+        let allow_flags = f.placement.flag.is_some() || (f.placement.attr && !f.placement.keyed);
+        let allow_value = f.placement.value;
+        let has_placement =
+            allow_attr_keyed || allow_value || f.placement.positional.is_some() || allow_flags;
+
+        let cfg_ident = format_ident!("__kdl_cfg_{}", ident);
+        let acc_ident = format_ident!("__kdl_acc_{}", ident);
+        let attr_cnt_ident = format_ident!("__kdl_attr_cnt_{}", ident);
+        let flag_acc_ident = format_ident!("__kdl_flag_acc_{}", ident);
+        let overrides = generate_field_overrides(f);
+
+        let (custom_pos_expr, custom_neg_expr) = match &f.placement.flag {
+            Some((pos, neg)) => (
+                match pos {
+                    Some(s) => quote! { ::core::option::Option::Some(#s) },
+                    None => quote! { ::core::option::Option::None },
+                },
+                match neg {
+                    Some(s) => quote! { ::core::option::Option::Some(#s) },
+                    None => quote! { ::core::option::Option::None },
+                },
+            ),
+            None => (
+                quote! { ::core::option::Option::None },
+                quote! { ::core::option::Option::None },
+            ),
+        };
+
+        scalar_setup.push(quote! {
+            let #cfg_ident = ::kdl_config::resolve_field(&struct_config, #overrides);
+            let mut #acc_ident: ::kdl_config::helpers::ScalarAccumulator<#value_ty, __KdlFastSource> =
+                ::kdl_config::helpers::ScalarAccumulator::new(#cfg_ident.conflict);
+            let mut #attr_cnt_ident: usize = 0;
+        });
+
+        // Keyed attribute match arm.
+        if has_placement && !allow_attr_keyed {
+            keyed_arms.push(quote! {
+                #kdl_key => {
+                    return Err(::kdl_config::KdlConfigError::incompatible_placement(
+                        #struct_name_str,
+                        #field_name,
+                        "keyed attributes are not allowed for this field",
+                    ));
+                }
+            });
+        } else {
+            let keyed_allowed_expr = if has_placement {
+                quote! { true }
+            } else {
+                quote! {
+                    matches!(
+                        #cfg_ident.default_placement,
+                        ::kdl_config::DefaultPlacement::Exhaustive | ::kdl_config::DefaultPlacement::Attr
+                    )
+                }
+            };
+            keyed_arms.push(quote! {
+                #kdl_key if #keyed_allowed_expr => {
+                    __kdl_matched_key = true;
+                    #attr_cnt_ident += 1;
+                    if #cfg_ident.bool_mode == ::kdl_config::BoolMode::PresenceOnly {
+                        return Err(::kdl_config::KdlConfigError::incompatible_placement(
+                            #struct_name_str,
+                            #field_name,
+                            "explicit values are not allowed in presence-only mode",
+                        ));
+                    }
+                    let __v = #convert_fn::<#value_ty>(
+                        __entry.value(),
+                        #struct_name_str,
+                        #field_name,
+                        #kdl_key,
+                        ::kdl_config::Placement::AttrKeyed,
+                    )?;
+                    #acc_ident.push(__v, __KdlFastSource::AttrKeyed(__entry_idx));
+                }
+            });
+        }
+
+        // Positional match arm (buffered so AttrKeyed -> Arg -> Flag -> Child precedence matches `decode`).
+        if let Some(pos_idx) = f.placement.positional {
+            has_any_positional_field = true;
+            let pos_buf_ident = format_ident!("__kdl_pos_buf_{}", ident);
+            scalar_setup.push(quote! {
+                let mut #pos_buf_ident: ::core::option::Option<#value_ty> = ::core::option::Option::None;
+            });
+            positional_arms.push(quote! {
+                #pos_idx => {
+                    if #cfg_ident.bool_mode == ::kdl_config::BoolMode::PresenceOnly {
+                        return Err(::kdl_config::KdlConfigError::incompatible_placement(
+                            #struct_name_str,
+                            #field_name,
+                            "explicit values are not allowed in presence-only mode",
+                        ));
+                    }
+                    let __v = #convert_fn::<#value_ty>(
+                        __entry.value(),
+                        #struct_name_str,
+                        #field_name,
+                        #kdl_key,
+                        ::kdl_config::Placement::AttrPositional,
+                    )?;
+                    #pos_buf_ident = ::core::option::Option::Some(__v);
+                }
+            });
+            flag_finishes.insert(
+                0,
+                quote! {
+                    if let ::core::option::Option::Some(__v) = #pos_buf_ident {
+                        #acc_ident.push(__v, __KdlFastSource::Arg(#pos_idx));
+                    }
+                },
+            );
+        }
+
+        // Bool flag scanning inside the single entry pass.
+        if is_bool {
+            has_any_flag_field = true;
+            scalar_setup.push(quote! {
+                let mut #flag_acc_ident = ::kdl_config::fast_dom::FastFlagAcc::new();
+            });
+            flag_feeds.push(quote! {
+                #flag_acc_ident.feed(
+                    __flag_tok,
+                    __arg_idx,
+                    #kdl_key,
+                    #cfg_ident.flag_style,
+                    #custom_pos_expr,
+                    #custom_neg_expr,
+                );
+            });
+            let flags_allowed_expr = if has_placement {
+                quote! { #allow_flags }
+            } else {
+                quote! {
+                    matches!(
+                        #cfg_ident.default_placement,
+                        ::kdl_config::DefaultPlacement::Exhaustive | ::kdl_config::DefaultPlacement::Attr
+                    )
+                }
+            };
+            flag_finishes.push(quote! {
+                if let Some(__fm) = #flag_acc_ident.finish(
+                    #kdl_key,
+                    #cfg_ident.flag_style,
+                    #custom_pos_expr,
+                    #custom_neg_expr,
+                    #struct_name_str,
+                    #field_name,
+                )? {
+                    let __flags_allowed = #flags_allowed_expr;
+                    if #has_placement && !#allow_flags {
+                        return Err(::kdl_config::KdlConfigError::incompatible_placement(
+                            #struct_name_str,
+                            #field_name,
+                            "flag placement is not allowed for this field",
+                        ));
+                    }
+                    if #cfg_ident.bool_mode == ::kdl_config::BoolMode::ValueOnly && __flags_allowed {
+                        return Err(::kdl_config::KdlConfigError::incompatible_placement(
+                            #struct_name_str,
+                            #field_name,
+                            "flag placement is not allowed for value-only bools",
+                        ));
+                    }
+                    if __flags_allowed {
+                        if #cfg_ident.bool_mode == ::kdl_config::BoolMode::PresenceOnly && !__fm.value {
+                            return Err(::kdl_config::KdlConfigError::incompatible_placement(
+                                #struct_name_str,
+                                #field_name,
+                                "negative flags are not allowed in presence-only mode",
+                            ));
+                        }
+                        let __v: #value_ty = #convert_fn(
+                            &#bool_val_ctor(__fm.value),
+                            #struct_name_str,
+                            #field_name,
+                            #kdl_key,
+                            ::kdl_config::Placement::AttrFlag,
+                        )?;
+                        #acc_ident.push(__v, __KdlFastSource::Flag(__fm));
+                    }
+                }
+            });
+        }
+
+        let default_expr = generate_missing_expr(
+            f,
+            value_ty,
+            struct_name_str,
+            &field_name,
+            kdl_key,
+            false,
+            quote! { ::kdl_config::Placement::Unknown },
+        );
+        let finalize_value = if f.is_optional {
+            quote! { Some(__val) }
+        } else {
+            quote! { __val }
+        };
+        scalar_finalizers.push(quote! {
+            let #ident: #ty = if let Some((__val, __src)) = #acc_ident.finish(#struct_name_str, #field_name, #kdl_key)? {
+                match __src {
+                    __KdlFastSource::AttrKeyed(__idx) => {
+                        if #attr_cnt_ident > 1 {
+                            #claim_attr_on_fn(&mut claims, node, #kdl_key);
+                        } else {
+                            claims.claim_entry(__idx);
+                        }
+                    }
+                    __KdlFastSource::Arg(__idx) => {
+                        claims.claim_arg(__idx);
+                    }
+                    __KdlFastSource::Flag(__fm) => {
+                        __fm.claim_all(&mut claims);
+                    }
+                    __KdlFastSource::Child(__idx) => {
+                        claims.claim_child(__idx);
+                        __kdl_claimed_children += 1;
+                    }
+                }
+                #finalize_value
+            } else {
+                #default_expr
+            };
+        });
+    }
+
+    let source_enum = if scalar_fields.is_empty() {
+        quote! {}
+    } else {
+        quote! {
+            #[allow(dead_code)]
+            enum __KdlFastSource {
+                AttrKeyed(usize),
+                Arg(usize),
+                Flag(::kdl_config::fast_dom::FastFlagMatch),
+                Child(usize),
+            }
+        }
+    };
+
+    let entry_pass = if scalar_fields.is_empty() && rest_attrs_fields.is_empty() {
+        quote! {}
+    } else {
+        let pos_block = if has_any_positional_field || has_any_flag_field {
+            let pos_match = if has_any_positional_field {
+                quote! {
+                    match __arg_idx {
+                        #(#positional_arms)*
+                        _ => {}
+                    }
+                }
+            } else {
+                quote! {}
+            };
+            let flag_block = if has_any_flag_field {
+                if kdl_node_mode {
+                    quote! {
+                        if let ::kdl_config::KdlValue::String(__flag_str) = __entry.value() {
+                            let __flag_tok = __flag_str.as_str();
+                            #(#flag_feeds)*
+                        }
+                    }
+                } else {
+                    quote! {
+                        if let ::kdl_config::fast_dom::FastValue::String(__flag_cow) = __entry.value() {
+                            let __flag_tok = __flag_cow.as_ref();
+                            #(#flag_feeds)*
+                        }
+                    }
+                }
+            } else {
+                quote! {}
+            };
+            quote! {
+                #pos_match
+                #flag_block
+                __arg_idx += 1;
+            }
+        } else {
+            quote! {}
+        };
+
+        let arg_idx_decl = if has_any_positional_field || has_any_flag_field {
+            quote! { let mut __arg_idx: usize = 0; }
+        } else {
+            quote! {}
+        };
+
+        let keyed_branch = if keyed_arms.is_empty() {
+            quote! { __kdl_unclaimed_keyed += 1; }
+        } else {
+            quote! {
+                let mut __kdl_matched_key = false;
+                match __key {
+                    #(#keyed_arms)*
+                    _ => {}
+                }
+                if !__kdl_matched_key {
+                    __kdl_unclaimed_keyed += 1;
+                }
+            }
+        };
+
+        let entry_key_expr = if kdl_node_mode {
+            quote! { __entry.name().map(|n| n.value()) }
+        } else {
+            quote! { __entry.name_str() }
+        };
+
+        quote! {
+            #arg_idx_decl
+            for (__entry_idx, __entry) in node.entries().iter().enumerate() {
+                if let Some(__key) = #entry_key_expr {
+                    #keyed_branch
+                } else {
+                    #pos_block
+                }
+            }
+            #(#flag_finishes)*
+        }
+    };
+
+    // Pass A: single-pass children loop for value-capable scalars, named `child`, and named `children`.
+    let single_vec_child_field = named_children_fields.len() == 1
+        && named_child_fields.is_empty()
+        && value_capable_scalars.is_empty()
+        && children_any_fields.is_empty();
+    let single_any_vec_field = children_any_fields.len() == 1
+        && named_child_fields.is_empty()
+        && named_children_fields.is_empty()
+        && value_capable_scalars.is_empty();
+
+    let mut child_setup = Vec::new();
+    let mut child_match_arms = Vec::new();
+    let mut child_finalizers = Vec::new();
+
+    for f in &value_capable_scalars {
+        let ident = &f.ident;
+        let field_name = ident.to_string();
+        let kdl_key = &f.kdl_key;
+        let ty = &f.ty;
+        let value_ty = if f.is_optional {
+            f.inner_type().unwrap()
+        } else {
+            ty
+        };
+        let is_bool = f.is_bool;
+        let cfg_ident = format_ident!("__kdl_cfg_{}", ident);
+        let acc_ident = format_ident!("__kdl_acc_{}", ident);
+        let allow_value = f.placement.value;
+        let val_allowed_expr = if allow_value {
+            quote! { true }
+        } else {
+            quote! {
+                matches!(
+                    #cfg_ident.default_placement,
+                    ::kdl_config::DefaultPlacement::Exhaustive | ::kdl_config::DefaultPlacement::Value
+                )
+            }
+        };
+
+        let argc_expr = if kdl_node_mode {
+            quote! { ::kdl_config::helpers::arg_count(__child) }
+        } else {
+            quote! { __child.arg_count() }
+        };
+        let child_has_children_expr = if kdl_node_mode {
+            quote! { __child.children().is_some_and(|c| !c.nodes().is_empty()) }
+        } else {
+            quote! { __child.has_children() }
+        };
+        let child_has_named_expr = if kdl_node_mode {
+            quote! { __child.entries().iter().any(|e| e.name().is_some()) }
+        } else {
+            quote! { __child.has_named_entries() }
+        };
+
+        child_match_arms.push(quote! {
+            #kdl_key if #val_allowed_expr => {
+                let __argc = #argc_expr;
+                if #cfg_ident.bool_mode == ::kdl_config::BoolMode::PresenceOnly {
+                    if __argc == 0 && !#child_has_children_expr && !#child_has_named_expr {
+                        let __v: #value_ty = #convert_fn(
+                            &#bool_val_ctor(true),
+                            #struct_name_str,
+                            #field_name,
+                            #kdl_key,
+                            ::kdl_config::Placement::Value,
+                        )?;
+                        #acc_ident.push(__v, __KdlFastSource::Child(__child_pos));
+                    } else {
+                        return Err(::kdl_config::KdlConfigError::incompatible_placement(
+                            #struct_name_str,
+                            #field_name,
+                            "explicit values are not allowed in presence-only mode",
+                        ));
+                    }
+                } else if __argc == 0 {
+                    if #is_bool
+                        && #cfg_ident.bool_mode != ::kdl_config::BoolMode::ValueOnly
+                        && !#child_has_children_expr
+                        && !#child_has_named_expr
+                    {
+                        let __v: #value_ty = #convert_fn(
+                            &#bool_val_ctor(true),
+                            #struct_name_str,
+                            #field_name,
+                            #kdl_key,
+                            ::kdl_config::Placement::Value,
+                        )?;
+                        #acc_ident.push(__v, __KdlFastSource::Child(__child_pos));
+                    } else {
+                        return Err(::kdl_config::KdlConfigError::missing_required(
+                            #struct_name_str,
+                            #field_name,
+                            #kdl_key,
+                            ::kdl_config::Placement::Value,
+                        ));
+                    }
+                } else if __argc == 1 {
+                    let __arg = __child.arg(0).unwrap();
+                    let __v = #convert_fn::<#value_ty>(
+                        __arg,
+                        #struct_name_str,
+                        #field_name,
+                        #kdl_key,
+                        ::kdl_config::Placement::Value,
+                    )?;
+                    #acc_ident.push(__v, __KdlFastSource::Child(__child_pos));
+                } else {
+                    return Err(::kdl_config::KdlConfigError::too_many(
+                        #struct_name_str,
+                        #field_name,
+                        #kdl_key,
+                        ::kdl_config::Placement::Value,
+                        __argc,
+                    ));
+                }
+            }
+        });
+    }
+
+    for f in &named_child_fields {
+        let ident = &f.ident;
+        let field_name = ident.to_string();
+        let kdl_key = &f.kdl_key;
+        let ty = &f.ty;
+        let child_ty = if f.is_optional {
+            f.inner_type().unwrap()
+        } else {
+            ty
+        };
+        let cfg_ident = format_ident!("__kdl_cfg_{}", ident);
+        let acc_ident = format_ident!("__kdl_acc_{}", ident);
+        let sib_ident = format_ident!("__kdl_sib_{}", ident);
+        let overrides = generate_field_overrides(f);
+        let has_explicit = f.placement.child || f.placement.children;
+        let allowed_expr = if has_explicit {
+            quote! { true }
+        } else {
+            quote! {
+                matches!(
+                    #cfg_ident.default_placement,
+                    ::kdl_config::DefaultPlacement::Exhaustive | ::kdl_config::DefaultPlacement::Child
+                )
+            }
+        };
+
+        child_setup.push(quote! {
+            let #cfg_ident = ::kdl_config::resolve_field(&struct_config, #overrides);
+            let mut #acc_ident: ::kdl_config::helpers::ScalarAccumulator<#child_ty, usize> =
+                ::kdl_config::helpers::ScalarAccumulator::new(#cfg_ident.conflict);
+            let mut #sib_ident: usize = 0;
+        });
+
+        child_match_arms.push(quote! {
+            #kdl_key if #allowed_expr => {
+                let __sib = #sib_ident;
+                #sib_ident += 1;
+                let __frame = ::kdl_config::fast_dom::FastPathFrame {
+                    parent: #parent_frame_expr,
+                    name: #kdl_key,
+                    index: __sib,
+                };
+                let __child_ctx = ctx.with_frame(&__frame);
+                let __v = <#child_ty as ::kdl_config::KdlDecode>::#child_decode_method(__child, &__child_ctx)
+                    .map_err(|err| __child_ctx.enrich_error(err, #child_span_expr))?;
+                #acc_ident.push(__v, __child_pos);
+            }
+        });
+
+        let default_expr = generate_missing_expr(
+            f,
+            child_ty,
+            struct_name_str,
+            &field_name,
+            kdl_key,
+            false,
+            quote! { ::kdl_config::Placement::Child },
+        );
+        let finalize = if f.is_optional {
+            quote! { Some(__val) }
+        } else {
+            quote! { __val }
+        };
+        child_finalizers.push(quote! {
+            let #ident: #ty = if let Some((__val, __idx)) = #acc_ident.finish(#struct_name_str, #field_name, #kdl_key)? {
+                claims.claim_child(__idx);
+                __kdl_claimed_children += 1;
+                #finalize
+            } else {
+                #default_expr
+            };
+        });
+    }
+
+    for f in &named_children_fields {
+        let ident = &f.ident;
+        let field_name = ident.to_string();
+        let kdl_key = &f.kdl_key;
+        let ty = &f.ty;
+        let is_option_vec = f.is_option_vec;
+        let inner_vec_ty = if is_option_vec {
+            f.inner_type().unwrap()
+        } else {
+            ty
+        };
+        let elem_ty = extract_inner_type(inner_vec_ty).unwrap();
+        let vec_ident = format_ident!("__kdl_vec_{}", ident);
+        let sib_ident = format_ident!("__kdl_sib_{}", ident);
+        let vec_init = if single_vec_child_field {
+            quote! { ::std::vec::Vec::with_capacity(#child_count_expr) }
+        } else {
+            quote! { ::std::vec::Vec::new() }
+        };
+
+        child_setup.push(quote! {
+            let mut #vec_ident: ::std::vec::Vec<#elem_ty> = #vec_init;
+            let mut #sib_ident: usize = 0;
+        });
+
+        child_match_arms.push(quote! {
+            #kdl_key => {
+                let __sib = #sib_ident;
+                #sib_ident += 1;
+                let __frame = ::kdl_config::fast_dom::FastPathFrame {
+                    parent: #parent_frame_expr,
+                    name: #kdl_key,
+                    index: __sib,
+                };
+                let __child_ctx = ctx.with_frame(&__frame);
+                let __v = <#elem_ty as ::kdl_config::KdlDecode>::#child_decode_method(__child, &__child_ctx)
+                    .map_err(|err| __child_ctx.enrich_error(err, #child_span_expr))?;
+                claims.claim_child(__child_pos);
+                __kdl_claimed_children += 1;
+                #vec_ident.push(__v);
+            }
+        });
+
+        let default_expr = generate_missing_expr(
+            f,
+            inner_vec_ty,
+            struct_name_str,
+            &field_name,
+            kdl_key,
+            true,
+            quote! { ::kdl_config::Placement::Children },
+        );
+        let finalize = if is_option_vec {
+            quote! { Some(#vec_ident) }
+        } else {
+            quote! { #vec_ident }
+        };
+        child_finalizers.push(quote! {
+            let #ident: #ty = if !#vec_ident.is_empty() {
+                #finalize
+            } else {
+                #default_expr
+            };
+        });
+    }
+
+    let named_children_pass = if child_match_arms.is_empty() {
+        quote! {}
+    } else if kdl_node_mode {
+        quote! {
+            #(#child_setup)*
+            if !__kdl_children_slice.is_empty() {
+                for (__child_pos, __child) in __kdl_children_slice.iter().enumerate() {
+                    match __child.name_str() {
+                        #(#child_match_arms)*
+                        _ => {}
+                    }
+                }
+            }
+            #(#child_finalizers)*
+        }
+    } else {
+        quote! {
+            #(#child_setup)*
+            if node.has_children() {
+                for (__child_pos, &__child_idx) in node.child_indices().iter().enumerate() {
+                    let __child = node.child(__child_idx);
+                    match __child.name_str() {
+                        #(#child_match_arms)*
+                        _ => {}
+                    }
+                }
+            }
+            #(#child_finalizers)*
+        }
+    };
+
+    // Pass B: `children_any` fields (and implicit NodeVec without explicit child/children placement).
+    let mut any_children_stmts = Vec::new();
+    for f in &children_any_fields {
+        let ident = &f.ident;
+        let field_name = ident.to_string();
+        let kdl_key = &f.kdl_key;
+        let ty = &f.ty;
+        let kind = field_kind(f);
+        let cfg_ident = format_ident!("__kdl_cfg_{}", ident);
+        let overrides = generate_field_overrides(f);
+
+        match kind {
+            FieldKind::NodeVec => {
+                let is_option_vec = f.is_option_vec;
+                let inner_vec_ty = if is_option_vec {
+                    f.inner_type().unwrap()
+                } else {
+                    ty
+                };
+                let elem_ty = extract_inner_type(inner_vec_ty).unwrap();
+                let vec_init = if single_any_vec_field {
+                    quote! { ::std::vec::Vec::with_capacity(#child_count_expr) }
+                } else {
+                    quote! { ::std::vec::Vec::new() }
+                };
+                let allowed_expr = if f.placement.children_any {
+                    quote! { true }
+                } else {
+                    quote! {
+                        matches!(
+                            #cfg_ident.default_placement,
+                            ::kdl_config::DefaultPlacement::Exhaustive | ::kdl_config::DefaultPlacement::Child
+                        )
+                    }
+                };
+                let default_expr = generate_missing_expr(
+                    f,
+                    inner_vec_ty,
+                    struct_name_str,
+                    &field_name,
+                    kdl_key,
+                    true,
+                    quote! { ::kdl_config::Placement::Children },
+                );
+                let finalize = if is_option_vec {
+                    quote! { Some(__vals) }
+                } else {
+                    quote! { __vals }
+                };
+                let any_loop_body = quote! {
+                    let __child_name = __child.name_str();
+                    let __sib = __sibs.next_index(__child_name);
+                    if claims.is_child_claimed(__child_pos) {
+                        continue;
+                    }
+                    let __frame = ::kdl_config::fast_dom::FastPathFrame {
+                        parent: #parent_frame_expr,
+                        name: __child_name,
+                        index: __sib,
+                    };
+                    let __child_ctx = ctx.with_frame(&__frame);
+                    match <#elem_ty as ::kdl_config::KdlDecode>::#child_decode_method(__child, &__child_ctx) {
+                        Ok(__v) => {
+                            claims.claim_child(__child_pos);
+                            __kdl_claimed_children += 1;
+                            __vals.push(__v);
+                        }
+                        Err(err) => match err.kind {
+                            ::kdl_config::ErrorKind::NodeNameMismatch { .. }
+                            | ::kdl_config::ErrorKind::NoMatchingChoice { .. } => continue,
+                            _ => return Err(__child_ctx.enrich_error(err, #child_span_expr)),
+                        },
+                    }
+                };
+                let any_iter = if kdl_node_mode {
+                    quote! {
+                        for (__child_pos, __child) in __kdl_children_slice.iter().enumerate() {
+                            #any_loop_body
+                        }
+                    }
+                } else {
+                    quote! {
+                        for (__child_pos, &__child_idx) in node.child_indices().iter().enumerate() {
+                            let __child = node.child(__child_idx);
+                            #any_loop_body
+                        }
+                    }
+                };
+                any_children_stmts.push(quote! {
+                    let #ident: #ty = {
+                        let #cfg_ident = ::kdl_config::resolve_field(&struct_config, #overrides);
+                        let mut __vals: ::std::vec::Vec<#elem_ty> = if #allowed_expr && #has_children_expr {
+                            #vec_init
+                        } else {
+                            ::std::vec::Vec::new()
+                        };
+                        if #allowed_expr && #has_children_expr {
+                            let mut __sibs = ::kdl_config::helpers::SiblingIndexTracker::new();
+                            #any_iter
+                        }
+                        if !__vals.is_empty() {
+                            #finalize
+                        } else {
+                            #default_expr
+                        }
+                    };
+                });
+            }
+            FieldKind::Node => {
+                let child_ty = if f.is_optional {
+                    f.inner_type().unwrap()
+                } else {
+                    ty
+                };
+                let default_expr = generate_missing_expr(
+                    f,
+                    child_ty,
+                    struct_name_str,
+                    &field_name,
+                    kdl_key,
+                    false,
+                    quote! { ::kdl_config::Placement::Child },
+                );
+                let finalize = if f.is_optional {
+                    quote! { Some(__val) }
+                } else {
+                    quote! { __val }
+                };
+                let single_any_body = quote! {
+                    let __child_name = __child.name_str();
+                    let __sib = __sibs.next_index(__child_name);
+                    if claims.is_child_claimed(__child_pos) {
+                        continue;
+                    }
+                    let __frame = ::kdl_config::fast_dom::FastPathFrame {
+                        parent: #parent_frame_expr,
+                        name: __child_name,
+                        index: __sib,
+                    };
+                    let __child_ctx = ctx.with_frame(&__frame);
+                    match <#child_ty as ::kdl_config::KdlDecode>::#child_decode_method(__child, &__child_ctx) {
+                        Ok(__v) => __acc.push(__v, __child_pos),
+                        Err(err) => match err.kind {
+                            ::kdl_config::ErrorKind::NodeNameMismatch { .. }
+                            | ::kdl_config::ErrorKind::NoMatchingChoice { .. } => continue,
+                            _ => return Err(__child_ctx.enrich_error(err, #child_span_expr)),
+                        },
+                    }
+                };
+                let single_any_iter = if kdl_node_mode {
+                    quote! {
+                        for (__child_pos, __child) in __kdl_children_slice.iter().enumerate() {
+                            #single_any_body
+                        }
+                    }
+                } else {
+                    quote! {
+                        for (__child_pos, &__child_idx) in node.child_indices().iter().enumerate() {
+                            let __child = node.child(__child_idx);
+                            #single_any_body
+                        }
+                    }
+                };
+                any_children_stmts.push(quote! {
+                    let #ident: #ty = {
+                        let #cfg_ident = ::kdl_config::resolve_field(&struct_config, #overrides);
+                        let mut __acc: ::kdl_config::helpers::ScalarAccumulator<#child_ty, usize> =
+                            ::kdl_config::helpers::ScalarAccumulator::new(#cfg_ident.conflict);
+                        if #has_children_expr {
+                            let mut __sibs = ::kdl_config::helpers::SiblingIndexTracker::new();
+                            #single_any_iter
+                        }
+                        if let Some((__val, __idx)) = __acc.finish(#struct_name_str, #field_name, #kdl_key)? {
+                            claims.claim_child(__idx);
+                            __kdl_claimed_children += 1;
+                            #finalize
+                        } else {
+                            #default_expr
+                        }
+                    };
+                });
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    let rest_captures: Vec<TokenStream> = fields
+        .iter()
+        .filter_map(|f| {
+            let ident = &f.ident;
+            if f.rest_attrs {
+                let cap_fn = if kdl_node_mode {
+                    quote! { ::kdl_config::capture_rest_attrs }
+                } else {
+                    quote! { ::kdl_config::fast_dom::fast_capture_rest_attrs }
+                };
+                Some(quote! {
+                    let #ident = if __kdl_unclaimed_keyed > 0 {
+                        #cap_fn(node, &mut claims)
+                    } else {
+                        ::std::collections::BTreeMap::new()
+                    };
+                })
+            } else if f.rest_children {
+                let cap_fn = if kdl_node_mode {
+                    quote! { ::kdl_config::capture_rest_children }
+                } else {
+                    quote! { ::kdl_config::fast_dom::fast_capture_rest_children }
+                };
+                Some(quote! {
+                    let #ident = if __kdl_claimed_children < #child_count_expr {
+                        #cap_fn(node, &mut claims)
+                    } else {
+                        ::std::vec::Vec::new()
+                    };
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let field_names: Vec<&Ident> = fields.iter().map(|f| &f.ident).collect();
+
+    if kdl_node_mode {
+        Some(quote! {
+            #[allow(clippy::result_large_err, unused_mut, unused_variables)]
+            fn decode_kdl_lazy(
+                node: &::kdl_config::KdlNode,
+                ctx: &::kdl_config::fast_dom::KdlLazyContext<'_>,
+            ) -> ::core::result::Result<Self, ::kdl_config::KdlConfigError> {
+                let result = (|| {
+                    use ::kdl_config::KdlNodeExt as _;
+                    #validate_name
+                    let struct_overrides = #struct_overrides;
+                    let struct_config = ::kdl_config::resolve_struct(ctx.config(), struct_overrides);
+                    let mut claims = ::kdl_config::helpers::Claims::new();
+                    let mut __kdl_unclaimed_keyed: usize = 0;
+                    let mut __kdl_claimed_children: usize = 0;
+                    let __kdl_children_slice = node.children().map_or(&[][..], |c| c.nodes());
+
+                    #source_enum
+                    #(#modifier_stmts)*
+                    #(#scalar_setup)*
+                    #entry_pass
+                    #named_children_pass
+                    #(#scalar_finalizers)*
+                    #(#any_children_stmts)*
+                    #(#rest_captures)*
+
+                    if struct_config.deny_unknown {
+                        claims.check_unknowns(
+                            node,
+                            #struct_name_str,
+                            &[#(#valid_attr_keys),*],
+                            &[#(#valid_child_names),*],
+                        )?;
+                    }
+
+                    let mut __kdl_value = Self {
+                        #(#field_names,)*
+                        #(#skipped_fields: ::std::default::Default::default(),)*
+                    };
+
+                    #post_decode
+                    Ok(__kdl_value)
+                })();
+
+                result.map_err(|err| ctx.enrich_error(err, node))
+            }
+        })
+    } else {
+        Some(quote! {
+            #[allow(clippy::result_large_err, unused_mut, unused_variables)]
+            fn decode_fast(
+                node: ::kdl_config::fast_dom::FastNodeRef<'_, '_>,
+                ctx: &::kdl_config::fast_dom::FastDecodeContext<'_>,
+            ) -> ::core::result::Result<Self, ::kdl_config::KdlConfigError> {
+                let result = (|| {
+                    #validate_name
+                    let struct_overrides = #struct_overrides;
+                    let struct_config = ::kdl_config::resolve_struct(ctx.config, struct_overrides);
+                    let mut claims = ::kdl_config::helpers::Claims::new();
+                    let mut __kdl_unclaimed_keyed: usize = 0;
+                    let mut __kdl_claimed_children: usize = 0;
+
+                    #source_enum
+                    #(#modifier_stmts)*
+                    #(#scalar_setup)*
+                    #entry_pass
+                    #named_children_pass
+                    #(#scalar_finalizers)*
+                    #(#any_children_stmts)*
+                    #(#rest_captures)*
+
+                    if struct_config.deny_unknown {
+                        ::kdl_config::fast_dom::fast_check_unknowns(
+                            &claims,
+                            node,
+                            #struct_name_str,
+                            &[#(#valid_attr_keys),*],
+                            &[#(#valid_child_names),*],
+                        )?;
+                    }
+
+                    let mut __kdl_value = Self {
+                        #(#field_names,)*
+                        #(#skipped_fields: ::std::default::Default::default(),)*
+                    };
+
+                    #post_decode
+                    Ok(__kdl_value)
+                })();
+
+                result.map_err(|err| ctx.enrich_error(err, node.span_offset()))
+            }
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_generate_stream_decode(
+    struct_attrs: &StructAttrs,
+    struct_name_str: &str,
+    expected_node_name: Option<&str>,
+    fields: &[FieldInfo],
+    skipped_fields: &[Ident],
+    skipped_infos: &[FieldInfo],
+    valid_attr_keys: &[String],
+    valid_child_names: &[String],
+    post_decode: &TokenStream,
+    arena_lt: Option<&syn::Lifetime>,
+) -> Option<TokenStream> {
+    if !skipped_infos.is_empty() || !struct_attrs.validations.is_empty() {
+        return None;
+    }
+
+    for f in fields {
+        if f.is_skipped || f.rest_attrs || f.rest_children {
+            continue;
+        }
+        if f.flatten
+            || f.collection.is_some()
+            || f.select.is_some()
+            || f.path.is_some()
+            || f.tag_attr.is_some()
+            || !f.hoist_attrs.is_empty()
+            || f.placement.positional_list
+            || !f.kdl_aliases.is_empty()
+            || f.from_type.is_some()
+            || !f.schema.validations.is_empty()
+        {
+            return None;
+        }
+        if matches!(
+            field_kind(f),
+            FieldKind::ValueVec | FieldKind::Flatten | FieldKind::Collection
+        ) {
+            return None;
+        }
+    }
+
+    let mut modifier_fields: Vec<&FieldInfo> = Vec::new();
+    let mut scalar_fields: Vec<&FieldInfo> = Vec::new();
+    let mut named_child_fields: Vec<&FieldInfo> = Vec::new();
+    let mut named_children_fields: Vec<&FieldInfo> = Vec::new();
+    let mut children_any_fields: Vec<&FieldInfo> = Vec::new();
+    let mut rest_attrs_fields: Vec<&FieldInfo> = Vec::new();
+    let mut rest_children_fields: Vec<&FieldInfo> = Vec::new();
+
+    for f in fields {
+        if f.is_skipped {
+            continue;
+        }
+        if f.rest_attrs {
+            rest_attrs_fields.push(f);
+            continue;
+        }
+        if f.rest_children {
+            rest_children_fields.push(f);
+            continue;
+        }
+        match field_kind(f) {
+            FieldKind::Modifier => modifier_fields.push(f),
+            FieldKind::ValueScalar => scalar_fields.push(f),
+            FieldKind::Node => {
+                if f.placement.children_any {
+                    children_any_fields.push(f);
+                } else {
+                    named_child_fields.push(f);
+                }
+            }
+            FieldKind::NodeVec => {
+                if f.placement.children_any || !(f.placement.child || f.placement.children) {
+                    children_any_fields.push(f);
+                } else {
+                    named_children_fields.push(f);
+                }
+            }
+            FieldKind::ValueVec | FieldKind::Flatten | FieldKind::Collection => unreachable!(),
+        }
+    }
+
+    if children_any_fields.len() > 1 {
+        return None;
+    }
+
+    let mut child_match_keys = std::collections::HashSet::<&str>::new();
+    for f in &named_child_fields {
+        if !child_match_keys.insert(f.kdl_key.as_str()) {
+            return None;
+        }
+    }
+    for f in &named_children_fields {
+        if !child_match_keys.insert(f.kdl_key.as_str()) {
+            return None;
+        }
+    }
+    let mut value_capable_scalars: Vec<&FieldInfo> = Vec::new();
+    for f in &scalar_fields {
+        let allow_attr_keyed =
+            f.placement.keyed || (f.placement.attr && f.placement.flag.is_none());
+        let allow_flags = f.placement.flag.is_some() || (f.placement.attr && !f.placement.keyed);
+        let has_placement =
+            allow_attr_keyed || f.placement.value || f.placement.positional.is_some() || allow_flags;
+        let can_be_value_child = f.placement.value || !has_placement;
+        if can_be_value_child {
+            if !child_match_keys.insert(f.kdl_key.as_str()) {
+                return None;
+            }
+            value_capable_scalars.push(f);
+        }
+    }
+
+    let validate_name = if let Some(node_name) = expected_node_name {
+        quote! {
+            if !ctx.allow_any_name && node.name_str() != #node_name {
+                return Err(::kdl_config::KdlConfigError::node_name_mismatch(
+                    #struct_name_str,
+                    #node_name,
+                    node.name_str(),
+                ));
+            }
+        }
+    } else {
+        quote! {}
+    };
+
+    let struct_overrides = generate_struct_overrides(struct_attrs);
+    let modifier_stmts: Vec<TokenStream> = modifier_fields
+        .iter()
+        .map(|f| generate_modifier_parser(f))
+        .collect();
+
+    let mut scalar_setup = Vec::new();
+    let mut keyed_arms = Vec::new();
+    let mut positional_arms = Vec::new();
+    let mut flag_feeds = Vec::new();
+    let mut flag_finishes = Vec::new();
+    let mut scalar_finalizers = Vec::new();
+    let mut has_any_flag_field = false;
+    let mut has_any_positional_field = false;
+
+    for f in &scalar_fields {
+        let ident = &f.ident;
+        let field_name = ident.to_string();
+        let kdl_key = &f.kdl_key;
+        let ty = &f.ty;
+        let value_ty = if f.is_optional {
+            f.inner_type().unwrap()
+        } else {
+            ty
+        };
+        let is_bool = f.is_bool;
+        let allow_attr_keyed =
+            f.placement.keyed || (f.placement.attr && f.placement.flag.is_none());
+        let allow_flags = f.placement.flag.is_some() || (f.placement.attr && !f.placement.keyed);
+        let allow_value = f.placement.value;
+        let has_placement =
+            allow_attr_keyed || allow_value || f.placement.positional.is_some() || allow_flags;
+
+        let cfg_ident = format_ident!("__kdl_cfg_{}", ident);
+        let acc_ident = format_ident!("__kdl_acc_{}", ident);
+        let flag_acc_ident = format_ident!("__kdl_flag_acc_{}", ident);
+        let overrides = generate_field_overrides(f);
+
+        let (custom_pos_expr, custom_neg_expr) = match &f.placement.flag {
+            Some((pos, neg)) => (
+                match pos {
+                    Some(s) => quote! { ::core::option::Option::Some(#s) },
+                    None => quote! { ::core::option::Option::None },
+                },
+                match neg {
+                    Some(s) => quote! { ::core::option::Option::Some(#s) },
+                    None => quote! { ::core::option::Option::None },
+                },
+            ),
+            None => (
+                quote! { ::core::option::Option::None },
+                quote! { ::core::option::Option::None },
+            ),
+        };
+
+        scalar_setup.push(quote! {
+            let #cfg_ident = ::kdl_config::resolve_field(&struct_config, #overrides);
+            let mut #acc_ident: ::kdl_config::helpers::ScalarAccumulator<#value_ty, ()> =
+                ::kdl_config::helpers::ScalarAccumulator::new(#cfg_ident.conflict);
+        });
+
+        if has_placement && !allow_attr_keyed {
+            keyed_arms.push(quote! {
+                #kdl_key => {
+                    return Err(::kdl_config::KdlConfigError::incompatible_placement(
+                        #struct_name_str,
+                        #field_name,
+                        "keyed attributes are not allowed for this field",
+                    ));
+                }
+            });
+        } else {
+            let keyed_allowed_expr = if has_placement {
+                quote! { true }
+            } else {
+                quote! {
+                    matches!(
+                        #cfg_ident.default_placement,
+                        ::kdl_config::DefaultPlacement::Exhaustive | ::kdl_config::DefaultPlacement::Attr
+                    )
+                }
+            };
+            let convert_keyed = if arena_lt.is_some() {
+                quote! {
+                    ::kdl_config::convert_fast_value_in_checked::<#value_ty>(
+                        __entry.value(),
+                        arena,
+                        #struct_name_str,
+                        #field_name,
+                        #kdl_key,
+                        ::kdl_config::Placement::AttrKeyed,
+                    )?
+                }
+            } else {
+                quote! {
+                    ::kdl_config::convert_fast_value_checked::<#value_ty>(
+                        __entry.value(),
+                        #struct_name_str,
+                        #field_name,
+                        #kdl_key,
+                        ::kdl_config::Placement::AttrKeyed,
+                    )?
+                }
+            };
+            keyed_arms.push(quote! {
+                #kdl_key if #keyed_allowed_expr => {
+                    __kdl_matched_key = true;
+                    claims.claim_entry(__entry_idx);
+                    if #cfg_ident.bool_mode == ::kdl_config::BoolMode::PresenceOnly {
+                        return Err(::kdl_config::KdlConfigError::incompatible_placement(
+                            #struct_name_str,
+                            #field_name,
+                            "explicit values are not allowed in presence-only mode",
+                        ));
+                    }
+                    let __v = #convert_keyed;
+                    #acc_ident.push(__v, ());
+                }
+            });
+        }
+
+        if let Some(pos_idx) = f.placement.positional {
+            has_any_positional_field = true;
+            let pos_buf_ident = format_ident!("__kdl_pos_buf_{}", ident);
+            scalar_setup.push(quote! {
+                let mut #pos_buf_ident: ::core::option::Option<#value_ty> = ::core::option::Option::None;
+            });
+            let convert_pos = if arena_lt.is_some() {
+                quote! {
+                    ::kdl_config::convert_fast_value_in_checked::<#value_ty>(
+                        __entry.value(),
+                        arena,
+                        #struct_name_str,
+                        #field_name,
+                        #kdl_key,
+                        ::kdl_config::Placement::AttrPositional,
+                    )?
+                }
+            } else {
+                quote! {
+                    ::kdl_config::convert_fast_value_checked::<#value_ty>(
+                        __entry.value(),
+                        #struct_name_str,
+                        #field_name,
+                        #kdl_key,
+                        ::kdl_config::Placement::AttrPositional,
+                    )?
+                }
+            };
+            positional_arms.push(quote! {
+                #pos_idx => {
+                    if #cfg_ident.bool_mode == ::kdl_config::BoolMode::PresenceOnly {
+                        return Err(::kdl_config::KdlConfigError::incompatible_placement(
+                            #struct_name_str,
+                            #field_name,
+                            "explicit values are not allowed in presence-only mode",
+                        ));
+                    }
+                    let __v = #convert_pos;
+                    claims.claim_arg(#pos_idx);
+                    #pos_buf_ident = ::core::option::Option::Some(__v);
+                }
+            });
+            flag_finishes.insert(
+                0,
+                quote! {
+                    if let ::core::option::Option::Some(__v) = #pos_buf_ident {
+                        #acc_ident.push(__v, ());
+                    }
+                },
+            );
+        }
+
+        if is_bool {
+            has_any_flag_field = true;
+            scalar_setup.push(quote! {
+                let mut #flag_acc_ident = ::kdl_config::fast_dom::FastFlagAcc::new();
+            });
+            flag_feeds.push(quote! {
+                #flag_acc_ident.feed(
+                    __flag_tok,
+                    __arg_idx,
+                    #kdl_key,
+                    #cfg_ident.flag_style,
+                    #custom_pos_expr,
+                    #custom_neg_expr,
+                );
+            });
+            let flags_allowed_expr = if has_placement {
+                quote! { #allow_flags }
+            } else {
+                quote! {
+                    matches!(
+                        #cfg_ident.default_placement,
+                        ::kdl_config::DefaultPlacement::Exhaustive | ::kdl_config::DefaultPlacement::Attr
+                    )
+                }
+            };
+            flag_finishes.push(quote! {
+                if let Some(__fm) = #flag_acc_ident.finish(
+                    #kdl_key,
+                    #cfg_ident.flag_style,
+                    #custom_pos_expr,
+                    #custom_neg_expr,
+                    #struct_name_str,
+                    #field_name,
+                )? {
+                    let __flags_allowed = #flags_allowed_expr;
+                    if #has_placement && !#allow_flags {
+                        return Err(::kdl_config::KdlConfigError::incompatible_placement(
+                            #struct_name_str,
+                            #field_name,
+                            "flag placement is not allowed for this field",
+                        ));
+                    }
+                    if #cfg_ident.bool_mode == ::kdl_config::BoolMode::ValueOnly && __flags_allowed {
+                        return Err(::kdl_config::KdlConfigError::incompatible_placement(
+                            #struct_name_str,
+                            #field_name,
+                            "flag placement is not allowed for value-only bools",
+                        ));
+                    }
+                    if __flags_allowed {
+                        if #cfg_ident.bool_mode == ::kdl_config::BoolMode::PresenceOnly && !__fm.value {
+                            return Err(::kdl_config::KdlConfigError::incompatible_placement(
+                                #struct_name_str,
+                                #field_name,
+                                "negative flags are not allowed in presence-only mode",
+                            ));
+                        }
+                        let __v: #value_ty = if #is_bool {
+                            ::kdl_config::convert_fast_value_checked(
+                                &::kdl_config::fast_dom::FastValue::Bool(__fm.value),
+                                #struct_name_str,
+                                #field_name,
+                                #kdl_key,
+                                ::kdl_config::Placement::AttrFlag,
+                            )?
+                        } else {
+                            unreachable!()
+                        };
+                        __fm.claim_all(&mut claims);
+                        #acc_ident.push(__v, ());
+                    }
+                }
+            });
+        }
+
+        let default_expr = generate_missing_expr(
+            f,
+            value_ty,
+            struct_name_str,
+            &field_name,
+            kdl_key,
+            false,
+            quote! { ::kdl_config::Placement::Unknown },
+        );
+        let finalize_value = if f.is_optional {
+            quote! { Some(__val) }
+        } else {
+            quote! { __val }
+        };
+        scalar_finalizers.push(quote! {
+            let #ident: #ty = if let Some((__val, ())) = #acc_ident.finish(#struct_name_str, #field_name, #kdl_key)? {
+                #finalize_value
+            } else {
+                #default_expr
+            };
+        });
+    }
+
+    let entry_pass = if scalar_fields.is_empty() && rest_attrs_fields.is_empty() {
+        quote! {}
+    } else {
+        let pos_block = if has_any_positional_field || has_any_flag_field {
+            let pos_match = if has_any_positional_field {
+                quote! {
+                    match __arg_idx {
+                        #(#positional_arms)*
+                        _ => {}
+                    }
+                }
+            } else {
+                quote! {}
+            };
+            let flag_block = if has_any_flag_field {
+                quote! {
+                    if let ::kdl_config::fast_dom::FastValue::String(__flag_cow) = __entry.value() {
+                        let __flag_tok = __flag_cow.as_ref();
+                        #(#flag_feeds)*
+                    }
+                }
+            } else {
+                quote! {}
+            };
+            quote! {
+                #pos_match
+                #flag_block
+                __arg_idx += 1;
+            }
+        } else {
+            quote! {}
+        };
+
+        let arg_idx_decl = if has_any_positional_field || has_any_flag_field {
+            quote! { let mut __arg_idx: usize = 0; }
+        } else {
+            quote! {}
+        };
+
+        let keyed_branch = if keyed_arms.is_empty() {
+            quote! { __kdl_unclaimed_keyed += 1; }
+        } else {
+            quote! {
+                let mut __kdl_matched_key = false;
+                match __key {
+                    #(#keyed_arms)*
+                    _ => {}
+                }
+                if !__kdl_matched_key {
+                    __kdl_unclaimed_keyed += 1;
+                }
+            }
+        };
+
+        quote! {
+            {
+                let __kdl_entries = cursor.entries_of(node);
+                #arg_idx_decl
+                for (__entry_idx, __entry) in __kdl_entries.iter().enumerate() {
+                    if let Some(__key) = __entry.name_str() {
+                        #keyed_branch
+                    } else {
+                        #pos_block
+                    }
+                }
+                #(#flag_finishes)*
+            }
+        }
+    };
+
+    let rest_attrs_captures: Vec<TokenStream> = rest_attrs_fields
+        .iter()
+        .map(|f| {
+            let ident = &f.ident;
+            if f.is_arena_rest_attrs {
+                let empty_expr = if crate::attrs::extract_slice_inner(&f.ty)
+                    .is_some_and(|(_, is_mut)| is_mut)
+                {
+                    quote! { &mut [][..] }
+                } else {
+                    quote! { &[][..] }
+                };
+                quote! {
+                    let #ident = if __kdl_unclaimed_keyed > 0 {
+                        ::kdl_config::fast_dom::stream_capture_rest_attrs_in(
+                            cursor.entries_of(node),
+                            &mut claims,
+                            arena,
+                        )
+                    } else {
+                        #empty_expr
+                    };
+                }
+            } else {
+                quote! {
+                    let #ident = if __kdl_unclaimed_keyed > 0 {
+                        ::kdl_config::fast_dom::stream_capture_rest_attrs(
+                            cursor.entries_of(node),
+                            &mut claims,
+                        )
+                    } else {
+                        ::std::collections::BTreeMap::new()
+                    };
+                }
+            }
+        })
+        .collect();
+
+    // Children setup, match arms, and finalizers.
+    let single_vec_child_field = named_children_fields.len() == 1
+        && named_child_fields.is_empty()
+        && value_capable_scalars.is_empty()
+        && children_any_fields.is_empty();
+    let single_any_vec_field = children_any_fields.len() == 1
+        && named_child_fields.is_empty()
+        && named_children_fields.is_empty()
+        && value_capable_scalars.is_empty();
+
+    let mut child_setup = Vec::new();
+    let mut child_match_arms = Vec::new();
+    let mut child_finalizers = Vec::new();
+
+    for f in &value_capable_scalars {
+        let ident = &f.ident;
+        let field_name = ident.to_string();
+        let kdl_key = &f.kdl_key;
+        let ty = &f.ty;
+        let value_ty = if f.is_optional {
+            f.inner_type().unwrap()
+        } else {
+            ty
+        };
+        let is_bool = f.is_bool;
+        let cfg_ident = format_ident!("__kdl_cfg_{}", ident);
+        let acc_ident = format_ident!("__kdl_acc_{}", ident);
+        let allow_value = f.placement.value;
+        let val_allowed_expr = if allow_value {
+            quote! { true }
+        } else {
+            quote! {
+                matches!(
+                    #cfg_ident.default_placement,
+                    ::kdl_config::DefaultPlacement::Exhaustive | ::kdl_config::DefaultPlacement::Value
+                )
+            }
+        };
+
+        let convert_val_bool = if arena_lt.is_some() {
+            quote! {
+                ::kdl_config::convert_fast_value_in_checked(
+                    &::kdl_config::fast_dom::FastValue::Bool(true),
+                    arena,
+                    #struct_name_str,
+                    #field_name,
+                    #kdl_key,
+                    ::kdl_config::Placement::Value,
+                )?
+            }
+        } else {
+            quote! {
+                ::kdl_config::convert_fast_value_checked(
+                    &::kdl_config::fast_dom::FastValue::Bool(true),
+                    #struct_name_str,
+                    #field_name,
+                    #kdl_key,
+                    ::kdl_config::Placement::Value,
+                )?
+            }
+        };
+        let convert_val_arg = if arena_lt.is_some() {
+            quote! {
+                ::kdl_config::convert_fast_value_in_checked::<#value_ty>(
+                    __arg,
+                    arena,
+                    #struct_name_str,
+                    #field_name,
+                    #kdl_key,
+                    ::kdl_config::Placement::Value,
+                )?
+            }
+        } else {
+            quote! {
+                ::kdl_config::convert_fast_value_checked::<#value_ty>(
+                    __arg,
+                    #struct_name_str,
+                    #field_name,
+                    #kdl_key,
+                    ::kdl_config::Placement::Value,
+                )?
+            }
+        };
+
+        child_match_arms.push(quote! {
+            #kdl_key if #val_allowed_expr => {
+                __kdl_child_matched = true;
+                let (__argc, __child_has_named, __arg0_pos) = {
+                    let __ce = cursor.entries_of(&__child_hdr);
+                    let mut __c = 0usize;
+                    let mut __named = false;
+                    let mut __first = 0usize;
+                    for (__i, __e) in __ce.iter().enumerate() {
+                        if __e.name.is_some() {
+                            __named = true;
+                        } else {
+                            if __c == 0 {
+                                __first = __i;
+                            }
+                            __c += 1;
+                        }
+                    }
+                    (__c, __named, __first)
+                };
+                if #cfg_ident.bool_mode == ::kdl_config::BoolMode::PresenceOnly {
+                    let __child_has_children = cursor.consume_node_body_check_children(&__child_hdr)?;
+                    if __argc == 0 && !__child_has_children && !__child_has_named {
+                        let __v: #value_ty = #convert_val_bool;
+                        #acc_ident.push(__v, ());
+                    } else {
+                        return Err(::kdl_config::KdlConfigError::incompatible_placement(
+                            #struct_name_str,
+                            #field_name,
+                            "explicit values are not allowed in presence-only mode",
+                        ));
+                    }
+                } else if __argc == 0 {
+                    let __child_has_children = cursor.consume_node_body_check_children(&__child_hdr)?;
+                    if #is_bool
+                        && #cfg_ident.bool_mode != ::kdl_config::BoolMode::ValueOnly
+                        && !__child_has_children
+                        && !__child_has_named
+                    {
+                        let __v: #value_ty = #convert_val_bool;
+                        #acc_ident.push(__v, ());
+                    } else {
+                        return Err(::kdl_config::KdlConfigError::missing_required(
+                            #struct_name_str,
+                            #field_name,
+                            #kdl_key,
+                            ::kdl_config::Placement::Value,
+                        ));
+                    }
+                } else if __argc == 1 {
+                    let __v = {
+                        let __arg = cursor.entries_of(&__child_hdr)[__arg0_pos].value();
+                        #convert_val_arg
+                    };
+                    cursor.skip_node_body(&__child_hdr)?;
+                    #acc_ident.push(__v, ());
+                } else {
+                    return Err(::kdl_config::KdlConfigError::too_many(
+                        #struct_name_str,
+                        #field_name,
+                        #kdl_key,
+                        ::kdl_config::Placement::Value,
+                        __argc,
+                    ));
+                }
+            }
+        });
+    }
+
+    for f in &named_child_fields {
+        let ident = &f.ident;
+        let field_name = ident.to_string();
+        let kdl_key = &f.kdl_key;
+        let ty = &f.ty;
+        let child_ty = if f.is_optional {
+            f.inner_type().unwrap()
+        } else {
+            ty
+        };
+        let cfg_ident = format_ident!("__kdl_cfg_{}", ident);
+        let acc_ident = format_ident!("__kdl_acc_{}", ident);
+        let sib_ident = format_ident!("__kdl_sib_{}", ident);
+        let overrides = generate_field_overrides(f);
+        let has_explicit = f.placement.child || f.placement.children;
+        let allowed_expr = if has_explicit {
+            quote! { true }
+        } else {
+            quote! {
+                matches!(
+                    #cfg_ident.default_placement,
+                    ::kdl_config::DefaultPlacement::Exhaustive | ::kdl_config::DefaultPlacement::Child
+                )
+            }
+        };
+
+        child_setup.push(quote! {
+            let #cfg_ident = ::kdl_config::resolve_field(&struct_config, #overrides);
+            let mut #acc_ident: ::kdl_config::helpers::ScalarAccumulator<#child_ty, ()> =
+                ::kdl_config::helpers::ScalarAccumulator::new(#cfg_ident.conflict);
+            let mut #sib_ident: usize = 0;
+        });
+
+        let decode_child_call = if let Some(lt) = arena_lt {
+            quote! { <#child_ty as ::kdl_config::KdlDecodeIn<#lt>>::decode_stream_in(cursor, &__child_hdr, &__child_ctx, arena) }
+        } else {
+            quote! { <#child_ty as ::kdl_config::KdlDecode>::decode_stream_body(cursor, &__child_hdr, &__child_ctx) }
+        };
+        child_match_arms.push(quote! {
+            #kdl_key if #allowed_expr => {
+                __kdl_child_matched = true;
+                let __sib = #sib_ident;
+                #sib_ident += 1;
+                let __frame = ::kdl_config::fast_dom::FastPathFrame {
+                    parent: ctx.path,
+                    name: #kdl_key,
+                    index: __sib,
+                };
+                let __child_ctx = ctx.with_frame(&__frame);
+                let __v = #decode_child_call
+                    .map_err(|err| __child_ctx.enrich_error(err, __child_hdr.span_offset()))?;
+                #acc_ident.push(__v, ());
+            }
+        });
+
+        let default_expr = generate_missing_expr(
+            f,
+            child_ty,
+            struct_name_str,
+            &field_name,
+            kdl_key,
+            false,
+            quote! { ::kdl_config::Placement::Child },
+        );
+        let finalize = if f.is_optional {
+            quote! { Some(__val) }
+        } else {
+            quote! { __val }
+        };
+        child_finalizers.push(quote! {
+            let #ident: #ty = if let Some((__val, ())) = #acc_ident.finish(#struct_name_str, #field_name, #kdl_key)? {
+                #finalize
+            } else {
+                #default_expr
+            };
+        });
+    }
+
+    for f in &named_children_fields {
+        let ident = &f.ident;
+        let field_name = ident.to_string();
+        let kdl_key = &f.kdl_key;
+        let ty = &f.ty;
+        let is_option_vec = f.is_option_vec;
+        let inner_vec_ty = if is_option_vec {
+            f.inner_type().unwrap()
+        } else {
+            ty
+        };
+        let elem_ty = extract_inner_type(inner_vec_ty).unwrap();
+        let vec_ident = format_ident!("__kdl_vec_{}", ident);
+        let sib_ident = format_ident!("__kdl_sib_{}", ident);
+
+        let use_arena_col = arena_lt.is_some() && f.is_arena_slice;
+        if use_arena_col {
+            child_setup.push(quote! {
+                let mut #vec_ident: ::kdl_config::ArenaCollector<'_, #elem_ty> = ::kdl_config::ArenaCollector::new();
+                let mut #sib_ident: usize = 0;
+            });
+        } else {
+            child_setup.push(quote! {
+                let mut #vec_ident: ::std::vec::Vec<#elem_ty> = ::std::vec::Vec::new();
+                let mut #sib_ident: usize = 0;
+            });
+        }
+
+        let reserve_first = if single_vec_child_field {
+            let reserve_stmt = if use_arena_col {
+                quote! { #vec_ident.reserve_in(arena, __est); }
+            } else {
+                quote! { #vec_ident.reserve(__est); }
+            };
+            quote! {
+                if #vec_ident.is_empty()
+                    && (node.is_document_root || ctx.path.is_none_or(|p| p.parent.is_none()))
+                {
+                    let __item_bytes = cursor.pos().saturating_sub(__child_hdr.start).max(16);
+                    let __raw = cursor.remaining_bytes() / __item_bytes;
+                    if __raw > 3 {
+                        let __est = (__raw + (__raw >> 5) + 2).min(4096);
+                        #reserve_stmt
+                    }
+                }
+            }
+        } else {
+            quote! {}
+        };
+
+        let decode_elem_call = if let Some(lt) = arena_lt {
+            quote! { <#elem_ty as ::kdl_config::KdlDecodeIn<#lt>>::decode_stream_in(cursor, &__child_hdr, &__child_ctx, arena) }
+        } else {
+            quote! { <#elem_ty as ::kdl_config::KdlDecode>::decode_stream_body(cursor, &__child_hdr, &__child_ctx) }
+        };
+        let push_stmt = if use_arena_col {
+            quote! { #vec_ident.push(arena, __v); }
+        } else {
+            quote! { #vec_ident.push(__v); }
+        };
+        child_match_arms.push(quote! {
+            #kdl_key => {
+                __kdl_child_matched = true;
+                let __sib = #sib_ident;
+                #sib_ident += 1;
+                let __frame = ::kdl_config::fast_dom::FastPathFrame {
+                    parent: ctx.path,
+                    name: #kdl_key,
+                    index: __sib,
+                };
+                let __child_ctx = ctx.with_frame(&__frame);
+                let __v = #decode_elem_call
+                    .map_err(|err| __child_ctx.enrich_error(err, __child_hdr.span_offset()))?;
+                #reserve_first
+                #push_stmt
+            }
+        });
+
+        let default_expr = generate_missing_expr(
+            f,
+            inner_vec_ty,
+            struct_name_str,
+            &field_name,
+            kdl_key,
+            true,
+            quote! { ::kdl_config::Placement::Children },
+        );
+        let finished_val = if use_arena_col {
+            quote! { #vec_ident.finish(arena) }
+        } else {
+            quote! { #vec_ident }
+        };
+        let finalize = if is_option_vec {
+            quote! { Some(#finished_val) }
+        } else {
+            finished_val
+        };
+        child_finalizers.push(quote! {
+            let #ident: #ty = if !#vec_ident.is_empty() {
+                #finalize
+            } else {
+                #default_expr
+            };
+        });
+    }
+
+    let (any_child_setup, any_child_dispatch, any_child_finalizer) =
+        if let Some(&f) = children_any_fields.first() {
+            let ident = &f.ident;
+            let field_name = ident.to_string();
+            let kdl_key = &f.kdl_key;
+            let ty = &f.ty;
+            let cfg_ident = format_ident!("__kdl_cfg_{}", ident);
+            let overrides = generate_field_overrides(f);
+            match field_kind(f) {
+                FieldKind::NodeVec => {
+                    let is_option_vec = f.is_option_vec;
+                    let inner_vec_ty = if is_option_vec {
+                        f.inner_type().unwrap()
+                    } else {
+                        ty
+                    };
+                    let elem_ty = extract_inner_type(inner_vec_ty).unwrap();
+                    let allowed_expr = if f.placement.children_any {
+                        quote! { true }
+                    } else {
+                        quote! {
+                            matches!(
+                                #cfg_ident.default_placement,
+                                ::kdl_config::DefaultPlacement::Exhaustive | ::kdl_config::DefaultPlacement::Child
+                            )
+                        }
+                    };
+                    let default_expr = generate_missing_expr(
+                        f,
+                        inner_vec_ty,
+                        struct_name_str,
+                        &field_name,
+                        kdl_key,
+                        true,
+                        quote! { ::kdl_config::Placement::Children },
+                    );
+                    let use_arena_col = arena_lt.is_some() && f.is_arena_slice;
+                    let finished_any = if use_arena_col {
+                        quote! { __kdl_any_vals.finish(arena) }
+                    } else {
+                        quote! { __kdl_any_vals }
+                    };
+                    let finalize = if is_option_vec {
+                        quote! { Some(#finished_any) }
+                    } else {
+                        finished_any
+                    };
+                    let reserve_first = if single_any_vec_field {
+                        let reserve_stmt = if use_arena_col {
+                            quote! { __kdl_any_vals.reserve_in(arena, __est); }
+                        } else {
+                            quote! { __kdl_any_vals.reserve(__est); }
+                        };
+                        quote! {
+                            if __kdl_any_vals.is_empty()
+                                && (node.is_document_root || ctx.path.is_none_or(|p| p.parent.is_none()))
+                            {
+                                let __item_bytes = cursor.pos().saturating_sub(__child_hdr.start).max(16);
+                                let __raw = cursor.remaining_bytes() / __item_bytes;
+                                if __raw > 3 {
+                                    let __est = (__raw + (__raw >> 5) + 2).min(4096);
+                                    #reserve_stmt
+                                }
+                            }
+                        }
+                    } else {
+                        quote! {}
+                    };
+                    let any_vals_init = if use_arena_col {
+                        quote! { let mut __kdl_any_vals: ::kdl_config::ArenaCollector<'_, #elem_ty> = ::kdl_config::ArenaCollector::new(); }
+                    } else {
+                        quote! { let mut __kdl_any_vals: ::std::vec::Vec<#elem_ty> = ::std::vec::Vec::new(); }
+                    };
+                    let any_accepts_call = if let Some(lt) = arena_lt {
+                        quote! { <#elem_ty as ::kdl_config::KdlDecodeIn<#lt>>::accepts_node_name(__child_hdr.name_str()) }
+                    } else {
+                        quote! { <#elem_ty as ::kdl_config::KdlDecode>::accepts_node_name(__child_hdr.name_str()) }
+                    };
+                    let any_decode_call = if let Some(lt) = arena_lt {
+                        quote! { <#elem_ty as ::kdl_config::KdlDecodeIn<#lt>>::decode_stream_in(cursor, &__child_hdr, &__child_ctx, arena) }
+                    } else {
+                        quote! { <#elem_ty as ::kdl_config::KdlDecode>::decode_stream_body(cursor, &__child_hdr, &__child_ctx) }
+                    };
+                    let any_push_stmt = if use_arena_col {
+                        quote! { __kdl_any_vals.push(arena, __v); }
+                    } else {
+                        quote! { __kdl_any_vals.push(__v); }
+                    };
+                    (
+                        quote! {
+                            let #cfg_ident = ::kdl_config::resolve_field(&struct_config, #overrides);
+                            #any_vals_init
+                            let mut __kdl_any_sibs = ::kdl_config::fast_dom::StreamSiblingTracker::new();
+                        },
+                        quote! {
+                            let __sib = __kdl_any_sibs.next_index(
+                                __child_hdr.borrowed_name_str(),
+                                __child_hdr.name_str(),
+                            );
+                            if !__kdl_child_matched && #allowed_expr && #any_accepts_call {
+                                let __frame = ::kdl_config::fast_dom::FastPathFrame {
+                                    parent: ctx.path,
+                                    name: __child_hdr.name_str(),
+                                    index: __sib,
+                                };
+                                let __child_ctx = ctx.with_frame(&__frame);
+                                match #any_decode_call {
+                                    Ok(__v) => {
+                                        __kdl_child_matched = true;
+                                        #reserve_first
+                                        #any_push_stmt
+                                    }
+                                    Err(err) => match err.kind {
+                                        ::kdl_config::ErrorKind::NodeNameMismatch { .. }
+                                        | ::kdl_config::ErrorKind::NoMatchingChoice { .. } => {
+                                            __kdl_child_may_be_consumed = true;
+                                        }
+                                        _ => return Err(__child_ctx.enrich_error(err, __child_hdr.span_offset())),
+                                    },
+                                }
+                            }
+                        },
+                        quote! {
+                            let #ident: #ty = if !__kdl_any_vals.is_empty() {
+                                #finalize
+                            } else {
+                                #default_expr
+                            };
+                        },
+                    )
+                }
+                FieldKind::Node => {
+                    let child_ty = if f.is_optional {
+                        f.inner_type().unwrap()
+                    } else {
+                        ty
+                    };
+                    let default_expr = generate_missing_expr(
+                        f,
+                        child_ty,
+                        struct_name_str,
+                        &field_name,
+                        kdl_key,
+                        false,
+                        quote! { ::kdl_config::Placement::Child },
+                    );
+                    let finalize = if f.is_optional {
+                        quote! { Some(__val) }
+                    } else {
+                        quote! { __val }
+                    };
+                    let any_accepts_call = if let Some(lt) = arena_lt {
+                        quote! { <#child_ty as ::kdl_config::KdlDecodeIn<#lt>>::accepts_node_name(__child_hdr.name_str()) }
+                    } else {
+                        quote! { <#child_ty as ::kdl_config::KdlDecode>::accepts_node_name(__child_hdr.name_str()) }
+                    };
+                    let any_decode_call = if let Some(lt) = arena_lt {
+                        quote! { <#child_ty as ::kdl_config::KdlDecodeIn<#lt>>::decode_stream_in(cursor, &__child_hdr, &__child_ctx, arena) }
+                    } else {
+                        quote! { <#child_ty as ::kdl_config::KdlDecode>::decode_stream_body(cursor, &__child_hdr, &__child_ctx) }
+                    };
+                    (
+                        quote! {
+                            let #cfg_ident = ::kdl_config::resolve_field(&struct_config, #overrides);
+                            let mut __kdl_any_acc: ::kdl_config::helpers::ScalarAccumulator<#child_ty, ()> =
+                                ::kdl_config::helpers::ScalarAccumulator::new(#cfg_ident.conflict);
+                            let mut __kdl_any_sibs = ::kdl_config::fast_dom::StreamSiblingTracker::new();
+                        },
+                        quote! {
+                            let __sib = __kdl_any_sibs.next_index(
+                                __child_hdr.borrowed_name_str(),
+                                __child_hdr.name_str(),
+                            );
+                            if !__kdl_child_matched && #any_accepts_call {
+                                let __frame = ::kdl_config::fast_dom::FastPathFrame {
+                                    parent: ctx.path,
+                                    name: __child_hdr.name_str(),
+                                    index: __sib,
+                                };
+                                let __child_ctx = ctx.with_frame(&__frame);
+                                match #any_decode_call {
+                                    Ok(__v) => {
+                                        __kdl_child_matched = true;
+                                        __kdl_any_acc.push(__v, ());
+                                    }
+                                    Err(err) => match err.kind {
+                                        ::kdl_config::ErrorKind::NodeNameMismatch { .. }
+                                        | ::kdl_config::ErrorKind::NoMatchingChoice { .. } => {
+                                            __kdl_child_may_be_consumed = true;
+                                        }
+                                        _ => return Err(__child_ctx.enrich_error(err, __child_hdr.span_offset())),
+                                    },
+                                }
+                            }
+                        },
+                        quote! {
+                            let #ident: #ty = if let Some((__val, ())) = __kdl_any_acc.finish(#struct_name_str, #field_name, #kdl_key)? {
+                                #finalize
+                            } else {
+                                #default_expr
+                            };
+                        },
+                    )
+                }
+                _ => unreachable!(),
+            }
+        } else {
+            (quote! {}, quote! {}, quote! {})
+        };
+
+    let rest_children_init: Vec<TokenStream> = rest_children_fields
+        .iter()
+        .map(|f| {
+            let ident = &f.ident;
+            if arena_lt.is_some() && f.is_arena_rest_children {
+                let col_ident = format_ident!("__kdl_rc_{}", ident);
+                quote! {
+                    let mut #col_ident: ::kdl_config::ArenaCollector<'_, ::kdl_config::ArenaNode<'_>> =
+                        ::kdl_config::ArenaCollector::new();
+                }
+            } else {
+                quote! {
+                    let mut #ident: ::std::vec::Vec<::kdl_config::KdlNode> = ::std::vec::Vec::new();
+                }
+            }
+        })
+        .collect();
+    let rest_children_finish: Vec<TokenStream> = rest_children_fields
+        .iter()
+        .filter_map(|f| {
+            if arena_lt.is_some() && f.is_arena_rest_children {
+                let ident = &f.ident;
+                let col_ident = format_ident!("__kdl_rc_{}", ident);
+                Some(quote! {
+                    let #ident = #col_ident.finish(arena);
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let unmatched_child_action = if !rest_children_fields.is_empty() {
+        if rest_children_fields.len() == 1 {
+            let f = rest_children_fields[0];
+            let ident = &f.ident;
+            if arena_lt.is_some() && f.is_arena_rest_children {
+                let col_ident = format_ident!("__kdl_rc_{}", ident);
+                quote! {
+                    let __mat = cursor.materialize_arena_node(&__child_hdr, arena)?;
+                    #col_ident.push(arena, __mat);
+                }
+            } else {
+                quote! {
+                    #ident.push(cursor.materialize_kdl_node(&__child_hdr)?);
+                }
+            }
+        } else {
+            let idents: Vec<&Ident> = rest_children_fields.iter().map(|f| &f.ident).collect();
+            quote! {
+                let __mat = cursor.materialize_kdl_node(&__child_hdr)?;
+                #(#idents.push(__mat.clone());)*
+            }
+        }
+    } else {
+        quote! {
+            if struct_config.deny_unknown && __kdl_unknown_child_err.is_none() {
+                __kdl_unknown_child_err = ::core::option::Option::Some(
+                    ::kdl_config::KdlConfigError::unknown_child(
+                        #struct_name_str,
+                        __child_hdr.raw_name(),
+                        &[#(#valid_child_names),*],
+                    ),
+                );
+            }
+            if __kdl_child_may_be_consumed {
+                cursor.skip_whole_node(&__child_hdr)?;
+            } else {
+                cursor.skip_node_body(&__child_hdr)?;
+            }
+        }
+    };
+
+    let needs_child_loop = !child_match_arms.is_empty()
+        || !children_any_fields.is_empty()
+        || !rest_children_fields.is_empty();
+
+    let child_stream_body = if !needs_child_loop {
+        quote! {
+            if struct_config.deny_unknown {
+                while let ::core::option::Option::Some(__child_hdr) = cursor.next_node_header(!node.is_document_root)? {
+                    if __kdl_unknown_child_err.is_none() {
+                        __kdl_unknown_child_err = ::core::option::Option::Some(
+                            ::kdl_config::KdlConfigError::unknown_child(
+                                #struct_name_str,
+                                __child_hdr.raw_name(),
+                                &[#(#valid_child_names),*],
+                            ),
+                        );
+                    }
+                    cursor.skip_node_body(&__child_hdr)?;
+                }
+                cursor.finish_children_block(node)?;
+            } else {
+                cursor.skip_node_body(node)?;
+            }
+        }
+    } else {
+        let named_dispatch = if child_match_arms.is_empty() {
+            quote! {}
+        } else {
+            quote! {
+                match __child_hdr.name_str() {
+                    #(#child_match_arms)*
+                    _ => {}
+                }
+            }
+        };
+        quote! {
+            while let ::core::option::Option::Some(__child_hdr) = cursor.next_node_header(!node.is_document_root)? {
+                let mut __kdl_child_matched = false;
+                let mut __kdl_child_may_be_consumed = false;
+                #named_dispatch
+                #any_child_dispatch
+                if !__kdl_child_matched {
+                    #unmatched_child_action
+                }
+            }
+            cursor.finish_children_block(node)?;
+        }
+    };
+
+    let field_names: Vec<&Ident> = fields.iter().map(|f| &f.ident).collect();
+
+    let method_body = quote! {
+        let result = (|| {
+            #validate_name
+            let struct_overrides = #struct_overrides;
+            let struct_config = ::kdl_config::resolve_struct(ctx.config, struct_overrides);
+            let mut claims = ::kdl_config::helpers::Claims::new();
+            let mut __kdl_unclaimed_keyed: usize = 0;
+
+            #(#modifier_stmts)*
+            #(#scalar_setup)*
+            #entry_pass
+            #(#rest_attrs_captures)*
+
+            let mut __kdl_unknown_entry_err: ::core::option::Option<::kdl_config::KdlConfigError> = ::core::option::Option::None;
+            if struct_config.deny_unknown {
+                if let ::core::result::Result::Err(__err) = ::kdl_config::fast_dom::stream_check_unknown_entries(
+                    &claims,
+                    cursor.entries_of(node),
+                    #struct_name_str,
+                    &[#(#valid_attr_keys),*],
+                ) {
+                    __kdl_unknown_entry_err = ::core::option::Option::Some(__err);
+                }
+            }
+
+            cursor.release_entries(node);
+
+            #(#child_setup)*
+            #any_child_setup
+            #(#rest_children_init)*
+            let mut __kdl_unknown_child_err: ::core::option::Option<::kdl_config::KdlConfigError> = ::core::option::Option::None;
+            if node.has_children_block {
+                #child_stream_body
+            }
+
+            #(#scalar_finalizers)*
+            #(#child_finalizers)*
+            #any_child_finalizer
+            #(#rest_children_finish)*
+
+            if let ::core::option::Option::Some(__err) = __kdl_unknown_entry_err {
+                return ::core::result::Result::Err(__err);
+            }
+            if let ::core::option::Option::Some(__err) = __kdl_unknown_child_err {
+                return ::core::result::Result::Err(__err);
+            }
+
+            let mut __kdl_value = Self {
+                #(#field_names,)*
+                #(#skipped_fields: ::std::default::Default::default(),)*
+            };
+
+            #post_decode
+            Ok(__kdl_value)
+        })();
+
+        result.map_err(|err| ctx.enrich_error(err, node.span_offset()))
+    };
+
+    if let Some(lt) = arena_lt {
+        Some(quote! {
+            #[allow(clippy::result_large_err, unused_mut, unused_variables)]
+            fn decode_stream_in(
+                cursor: &mut ::kdl_config::fast_dom::StreamCursor<#lt>,
+                node: &::kdl_config::fast_dom::StreamNodeHeader<#lt>,
+                ctx: &::kdl_config::fast_dom::FastDecodeContext<'_>,
+                arena: &#lt ::kdl_config::KdlArena,
+            ) -> ::core::result::Result<Self, ::kdl_config::KdlConfigError> {
+                #method_body
+            }
+        })
+    } else {
+        Some(quote! {
+            const SUPPORTS_STREAM_DECODE: bool = true;
+
+            #[allow(clippy::result_large_err, unused_mut, unused_variables)]
+            fn decode_stream_body<'src>(
+                cursor: &mut ::kdl_config::fast_dom::StreamCursor<'src>,
+                node: &::kdl_config::fast_dom::StreamNodeHeader<'src>,
+                ctx: &::kdl_config::fast_dom::FastDecodeContext<'_>,
+            ) -> ::core::result::Result<Self, ::kdl_config::KdlConfigError> {
+                #method_body
+            }
+        })
     }
 }
 
@@ -646,14 +3202,14 @@ pub(crate) fn generate_skip_marks(field: &FieldInfo, struct_name: &str) -> Token
             });
         }
         if field.placement.attr || field.placement.keyed {
-            marks.push(quote! { claims.claim_attr(#key); });
+            marks.push(quote! { claims.claim_attr_on(node, #key); });
         }
         if let Some(idx) = field.placement.positional {
             marks.push(quote! { claims.claim_arg(#idx); });
         }
         if field.placement.positional_list {
             marks.push(quote! {
-                for idx in 0..node.args().len() {
+                for idx in 0..::kdl_config::helpers::arg_count(node) {
                     claims.claim_arg(idx);
                 }
             });
@@ -673,7 +3229,7 @@ pub(crate) fn generate_skip_marks(field: &FieldInfo, struct_name: &str) -> Token
                 marks.push(quote! {
                     match struct_config.default_placement {
                         ::kdl_config::DefaultPlacement::Exhaustive => {
-                            claims.claim_attr(#key);
+                            claims.claim_attr_on(node, #key);
                             for (idx, child) in node.iter_children().enumerate() {
                                 if child.name_str() == #key {
                                     claims.claim_child(idx);
@@ -681,7 +3237,7 @@ pub(crate) fn generate_skip_marks(field: &FieldInfo, struct_name: &str) -> Token
                             }
                         }
                         ::kdl_config::DefaultPlacement::Attr => {
-                            claims.claim_attr(#key);
+                            claims.claim_attr_on(node, #key);
                         }
                         ::kdl_config::DefaultPlacement::Value | ::kdl_config::DefaultPlacement::Child => {
                             for (idx, child) in node.iter_children().enumerate() {
@@ -709,10 +3265,8 @@ pub(crate) fn generate_skip_marks(field: &FieldInfo, struct_name: &str) -> Token
             }
             FieldKind::Flatten => {
                 marks.push(quote! {
-                    for key in node.attrs().keys() {
-                        claims.claim_attr(key);
-                    }
-                    for (idx, _) in node.args().iter().enumerate() {
+                    claims.claim_all_attrs_on(node);
+                    for idx in 0..::kdl_config::helpers::arg_count(node) {
                         claims.claim_arg(idx);
                     }
                     for (idx, _child) in node.iter_children().enumerate() {
@@ -731,11 +3285,11 @@ pub(crate) fn generate_skip_marks(field: &FieldInfo, struct_name: &str) -> Token
             None => (None, None),
         };
         let custom_pos_expr = match custom_pos {
-            Some(ref s) => quote! { Some(#s.to_string()) },
+            Some(ref s) => quote! { Some(#s) },
             None => quote! { None },
         };
         let custom_neg_expr = match custom_neg {
-            Some(ref s) => quote! { Some(#s.to_string()) },
+            Some(ref s) => quote! { Some(#s) },
             None => quote! { None },
         };
         let allow_flags =
@@ -743,15 +3297,15 @@ pub(crate) fn generate_skip_marks(field: &FieldInfo, struct_name: &str) -> Token
         let has_explicit_expr = has_explicit;
         marks.push(quote! {
             let field_config = ::kdl_config::resolve_field(&struct_config, #field_overrides);
-            let custom_pos = #custom_pos_expr;
-            let custom_neg = #custom_neg_expr;
+            let custom_pos: ::core::option::Option<&str> = #custom_pos_expr;
+            let custom_neg: ::core::option::Option<&str> = #custom_neg_expr;
             let flags_allowed = if #has_explicit_expr {
                 #allow_flags
             } else {
                 matches!(field_config.default_placement, ::kdl_config::DefaultPlacement::Exhaustive | ::kdl_config::DefaultPlacement::Attr)
             };
             if flags_allowed && field_config.bool_mode != ::kdl_config::BoolMode::ValueOnly {
-                if let Some((_flag_val, flag_indices)) = ::kdl_config::helpers::scan_flag_with_style(
+                let _ = ::kdl_config::helpers::scan_flag_with_style_claimed(
                     node,
                     #key,
                     field_config.flag_style,
@@ -759,11 +3313,8 @@ pub(crate) fn generate_skip_marks(field: &FieldInfo, struct_name: &str) -> Token
                     custom_neg,
                     #struct_name,
                     #field_name,
-                )? {
-                    for idx in flag_indices {
-                        claims.claim_arg(idx);
-                    }
-                }
+                    Some(&mut claims),
+                )?;
             }
         });
     }
@@ -820,7 +3371,6 @@ fn generate_value_scalar_parser(
         Some(ft) => ft,
         None => field_value_ty,
     };
-    let attr_values_ident = format_ident!("__kdl_attr_values_{}", field_ident);
     let attr_value_ident = format_ident!("__kdl_attr_value_{}", field_ident);
     let arg_value_ident = format_ident!("__kdl_arg_value_{}", field_ident);
     let child_ident = format_ident!("__kdl_child_{}", field_ident);
@@ -850,11 +3400,11 @@ fn generate_value_scalar_parser(
     };
 
     let custom_pos_expr = match custom_pos {
-        Some(ref s) => quote! { Some(#s.to_string()) },
+        Some(ref s) => quote! { Some(#s) },
         None => quote! { None },
     };
     let custom_neg_expr = match custom_neg {
-        Some(ref s) => quote! { Some(#s.to_string()) },
+        Some(ref s) => quote! { Some(#s) },
         None => quote! { None },
     };
 
@@ -899,7 +3449,7 @@ fn generate_value_scalar_parser(
         };
 
         if has_placement && !#allow_attr_keyed {
-            if node.attr_values(#kdl_key).is_some() {
+            if ::kdl_config::helpers::has_attr(node, #kdl_key) {
                 return Err(::kdl_config::KdlConfigError::incompatible_placement(
                     #struct_name,
                     #field_name,
@@ -909,15 +3459,15 @@ fn generate_value_scalar_parser(
         }
 
         if #is_bool && has_placement && !#allow_flags {
-            if let Some((_flag_val, _flag_indices)) = ::kdl_config::helpers::scan_flag_with_style(
+            if ::kdl_config::helpers::scan_flag_fast(
                 node,
                 #kdl_key,
                 field_config.flag_style,
-                custom_pos.clone(),
-                custom_neg.clone(),
+                custom_pos,
+                custom_neg,
                 #struct_name,
                 #field_name,
-            )? {
+            )?.is_some() {
                 return Err(::kdl_config::KdlConfigError::incompatible_placement(
                     #struct_name,
                     #field_name,
@@ -927,15 +3477,15 @@ fn generate_value_scalar_parser(
         }
 
         if #is_bool && field_config.bool_mode == ::kdl_config::BoolMode::ValueOnly && flags_allowed {
-            if let Some((_flag_val, _flag_indices)) = ::kdl_config::helpers::scan_flag_with_style(
+            if ::kdl_config::helpers::scan_flag_fast(
                 node,
                 #kdl_key,
                 field_config.flag_style,
-                custom_pos.clone(),
-                custom_neg.clone(),
+                custom_pos,
+                custom_neg,
                 #struct_name,
                 #field_name,
-            )? {
+            )?.is_some() {
                 return Err(::kdl_config::KdlConfigError::incompatible_placement(
                     #struct_name,
                     #field_name,
@@ -947,24 +3497,23 @@ fn generate_value_scalar_parser(
         if !has_placement {
             match field_config.default_placement {
                 ::kdl_config::DefaultPlacement::Exhaustive => {
-                    if let Some(#attr_values_ident) = node.attr_values(#kdl_key) {
-                        for #attr_value_ident in #attr_values_ident {
-                            if field_config.bool_mode == ::kdl_config::BoolMode::PresenceOnly {
-                                return Err(::kdl_config::KdlConfigError::incompatible_placement(
-                                    #struct_name,
-                                    #field_name,
-                                    "explicit values are not allowed in presence-only mode",
-                                ));
-                            }
-                            let v = ::kdl_config::convert_value_checked::<#value_ty>(
-                                #attr_value_ident,
+                    for (__kdl_entry_idx, #attr_value_ident) in ::kdl_config::helpers::iter_attr_entries(node, #kdl_key) {
+                        __kdl_attr_count += 1;
+                        if field_config.bool_mode == ::kdl_config::BoolMode::PresenceOnly {
+                            return Err(::kdl_config::KdlConfigError::incompatible_placement(
                                 #struct_name,
                                 #field_name,
-                                #kdl_key,
-                                ::kdl_config::Placement::AttrKeyed,
-                            )?;
-                            #candidates_ident.push((v, #source_ident::AttrKeyed));
+                                "explicit values are not allowed in presence-only mode",
+                            ));
                         }
+                        let v = ::kdl_config::convert_value_checked::<#value_ty>(
+                            #attr_value_ident,
+                            #struct_name,
+                            #field_name,
+                            #kdl_key,
+                            ::kdl_config::Placement::AttrKeyed,
+                        )?;
+                        #candidates_ident.push(v, #source_ident::AttrKeyed(__kdl_entry_idx));
                     }
 
                     if let Some(idx) = pos_index {
@@ -983,21 +3532,21 @@ fn generate_value_scalar_parser(
                                 #kdl_key,
                                 ::kdl_config::Placement::AttrPositional,
                             )?;
-                            #candidates_ident.push((v, #source_ident::Arg(idx)));
+                            #candidates_ident.push(v, #source_ident::Arg(idx));
                         }
                     }
 
                     if #is_bool && field_config.bool_mode != ::kdl_config::BoolMode::ValueOnly {
-                        if let Some((flag_val, flag_indices)) = ::kdl_config::helpers::scan_flag_with_style(
+                        if let Some(flag_match) = ::kdl_config::helpers::scan_flag_fast(
                             node,
                             #kdl_key,
                             field_config.flag_style,
-                            custom_pos.clone(),
-                            custom_neg.clone(),
+                            custom_pos,
+                            custom_neg,
                             #struct_name,
                             #field_name,
                         )? {
-                            if field_config.bool_mode == ::kdl_config::BoolMode::PresenceOnly && flag_val == false {
+                            if field_config.bool_mode == ::kdl_config::BoolMode::PresenceOnly && !flag_match.value {
                                 return Err(::kdl_config::KdlConfigError::incompatible_placement(
                                     #struct_name,
                                     #field_name,
@@ -1005,13 +3554,13 @@ fn generate_value_scalar_parser(
                                 ));
                             }
                             let v: #value_ty = ::kdl_config::convert_value_checked(
-                                &::kdl_config::KdlValue::Bool(flag_val),
+                                &::kdl_config::KdlValue::Bool(flag_match.value),
                                 #struct_name,
                                 #field_name,
                                 #kdl_key,
                                 ::kdl_config::Placement::AttrFlag,
                             )?;
-                            #candidates_ident.push((v, #source_ident::Flag(flag_indices)));
+                            #candidates_ident.push(v, #source_ident::Flag(flag_match));
                         }
                     }
 
@@ -1019,10 +3568,11 @@ fn generate_value_scalar_parser(
                         if #child_ident.name_str() != #kdl_key {
                             continue;
                         }
+                        let __kdl_argc = ::kdl_config::helpers::arg_count(#child_ident);
                         if field_config.bool_mode == ::kdl_config::BoolMode::PresenceOnly {
-                            if #child_ident.args().is_empty()
+                            if __kdl_argc == 0
                                 && #child_ident.iter_children().next().is_none()
-                                && #child_ident.attrs().is_empty()
+                                && !#child_ident.entries().iter().any(|e| e.name().is_some())
                             {
                                 let v: #value_ty = ::kdl_config::convert_value_checked(
                                     &::kdl_config::KdlValue::Bool(true),
@@ -1031,7 +3581,7 @@ fn generate_value_scalar_parser(
                                     #kdl_key,
                                     ::kdl_config::Placement::Value,
                                 )?;
-                                #candidates_ident.push((v, #source_ident::Child(child_index)));
+                                #candidates_ident.push(v, #source_ident::Child(child_index));
                             } else {
                                 return Err(::kdl_config::KdlConfigError::incompatible_placement(
                                     #struct_name,
@@ -1039,11 +3589,11 @@ fn generate_value_scalar_parser(
                                     "explicit values are not allowed in presence-only mode",
                                 ));
                             }
-                        } else if #child_ident.args().is_empty() {
+                        } else if __kdl_argc == 0 {
                             if #is_bool
                                 && field_config.bool_mode != ::kdl_config::BoolMode::ValueOnly
                                 && #child_ident.iter_children().next().is_none()
-                                && #child_ident.attrs().is_empty()
+                                && !#child_ident.entries().iter().any(|e| e.name().is_some())
                             {
                                 let v: #value_ty = ::kdl_config::convert_value_checked(
                                     &::kdl_config::KdlValue::Bool(true),
@@ -1052,7 +3602,7 @@ fn generate_value_scalar_parser(
                                     #kdl_key,
                                     ::kdl_config::Placement::Value,
                                 )?;
-                                #candidates_ident.push((v, #source_ident::Child(child_index)));
+                                #candidates_ident.push(v, #source_ident::Child(child_index));
                             } else {
                                 return Err(::kdl_config::KdlConfigError::missing_required(
                                     #struct_name,
@@ -1061,8 +3611,8 @@ fn generate_value_scalar_parser(
                                     ::kdl_config::Placement::Value,
                                 ));
                             }
-                        } else if #child_ident.args().len() == 1 {
-                            let #child_arg_ident = &#child_ident.args()[0];
+                        } else if __kdl_argc == 1 {
+                            let #child_arg_ident = #child_ident.arg(0).unwrap();
                             let v = ::kdl_config::convert_value_checked::<#value_ty>(
                                 #child_arg_ident,
                                 #struct_name,
@@ -1070,140 +3620,21 @@ fn generate_value_scalar_parser(
                                 #kdl_key,
                                 ::kdl_config::Placement::Value,
                             )?;
-                            #candidates_ident.push((v, #source_ident::Child(child_index)));
+                            #candidates_ident.push(v, #source_ident::Child(child_index));
                         } else {
                             return Err(::kdl_config::KdlConfigError::too_many(
                                 #struct_name,
                                 #field_name,
                                 #kdl_key,
                                 ::kdl_config::Placement::Value,
-                                #child_ident.args().len(),
+                                __kdl_argc,
                             ));
                         }
                     }
                 }
                 ::kdl_config::DefaultPlacement::Attr => {
-                    if let Some(#attr_values_ident) = node.attr_values(#kdl_key) {
-                        for #attr_value_ident in #attr_values_ident {
-                            if field_config.bool_mode == ::kdl_config::BoolMode::PresenceOnly {
-                                return Err(::kdl_config::KdlConfigError::incompatible_placement(
-                                    #struct_name,
-                                    #field_name,
-                                    "explicit values are not allowed in presence-only mode",
-                                ));
-                            }
-                            let v = ::kdl_config::convert_value_checked::<#value_ty>(
-                                #attr_value_ident,
-                                #struct_name,
-                                #field_name,
-                                #kdl_key,
-                                ::kdl_config::Placement::AttrKeyed,
-                            )?;
-                            #candidates_ident.push((v, #source_ident::AttrKeyed));
-                        }
-                    }
-
-                    if #is_bool && field_config.bool_mode != ::kdl_config::BoolMode::ValueOnly {
-                        if let Some((flag_val, flag_indices)) = ::kdl_config::helpers::scan_flag_with_style(
-                            node,
-                            #kdl_key,
-                            field_config.flag_style,
-                            custom_pos.clone(),
-                            custom_neg.clone(),
-                            #struct_name,
-                            #field_name,
-                        )? {
-                            if field_config.bool_mode == ::kdl_config::BoolMode::PresenceOnly && flag_val == false {
-                                return Err(::kdl_config::KdlConfigError::incompatible_placement(
-                                    #struct_name,
-                                    #field_name,
-                                    "negative flags are not allowed in presence-only mode",
-                                ));
-                            }
-                            let v: #value_ty = ::kdl_config::convert_value_checked(
-                                &::kdl_config::KdlValue::Bool(flag_val),
-                                #struct_name,
-                                #field_name,
-                                #kdl_key,
-                                ::kdl_config::Placement::AttrFlag,
-                            )?;
-                            #candidates_ident.push((v, #source_ident::Flag(flag_indices)));
-                        }
-                    }
-                }
-                ::kdl_config::DefaultPlacement::Value => {
-                    for (child_index, #child_ident) in node.iter_children().enumerate() {
-                        if #child_ident.name_str() != #kdl_key {
-                            continue;
-                        }
-                        if field_config.bool_mode == ::kdl_config::BoolMode::PresenceOnly {
-                            if #child_ident.args().is_empty()
-                                && #child_ident.iter_children().next().is_none()
-                                && #child_ident.attrs().is_empty()
-                            {
-                                let v: #value_ty = ::kdl_config::convert_value_checked(
-                                    &::kdl_config::KdlValue::Bool(true),
-                                    #struct_name,
-                                    #field_name,
-                                    #kdl_key,
-                                    ::kdl_config::Placement::Value,
-                                )?;
-                                #candidates_ident.push((v, #source_ident::Child(child_index)));
-                            } else {
-                                return Err(::kdl_config::KdlConfigError::incompatible_placement(
-                                    #struct_name,
-                                    #field_name,
-                                    "explicit values are not allowed in presence-only mode",
-                                ));
-                            }
-                        } else if #child_ident.args().is_empty() {
-                            if #is_bool
-                                && field_config.bool_mode != ::kdl_config::BoolMode::ValueOnly
-                                && #child_ident.iter_children().next().is_none()
-                                && #child_ident.attrs().is_empty()
-                            {
-                                let v: #value_ty = ::kdl_config::convert_value_checked(
-                                    &::kdl_config::KdlValue::Bool(true),
-                                    #struct_name,
-                                    #field_name,
-                                    #kdl_key,
-                                    ::kdl_config::Placement::Value,
-                                )?;
-                                #candidates_ident.push((v, #source_ident::Child(child_index)));
-                            } else {
-                                return Err(::kdl_config::KdlConfigError::missing_required(
-                                    #struct_name,
-                                    #field_name,
-                                    #kdl_key,
-                                    ::kdl_config::Placement::Value,
-                                ));
-                            }
-                        } else if #child_ident.args().len() == 1 {
-                            let v = ::kdl_config::convert_value_checked::<#value_ty>(
-                                &#child_ident.args()[0],
-                                #struct_name,
-                                #field_name,
-                                #kdl_key,
-                                ::kdl_config::Placement::Value,
-                            )?;
-                            #candidates_ident.push((v, #source_ident::Child(child_index)));
-                        } else {
-                            return Err(::kdl_config::KdlConfigError::too_many(
-                                #struct_name,
-                                #field_name,
-                                #kdl_key,
-                                ::kdl_config::Placement::Value,
-                                #child_ident.args().len(),
-                            ));
-                        }
-                    }
-                }
-                ::kdl_config::DefaultPlacement::Child => {}
-            }
-        } else {
-            if #allow_attr_keyed {
-                if let Some(#attr_values_ident) = node.attr_values(#kdl_key) {
-                    for #attr_value_ident in #attr_values_ident {
+                    for (__kdl_entry_idx, #attr_value_ident) in ::kdl_config::helpers::iter_attr_entries(node, #kdl_key) {
+                        __kdl_attr_count += 1;
                         if field_config.bool_mode == ::kdl_config::BoolMode::PresenceOnly {
                             return Err(::kdl_config::KdlConfigError::incompatible_placement(
                                 #struct_name,
@@ -1218,8 +3649,126 @@ fn generate_value_scalar_parser(
                             #kdl_key,
                             ::kdl_config::Placement::AttrKeyed,
                         )?;
-                        #candidates_ident.push((v, #source_ident::AttrKeyed));
+                        #candidates_ident.push(v, #source_ident::AttrKeyed(__kdl_entry_idx));
                     }
+
+                    if #is_bool && field_config.bool_mode != ::kdl_config::BoolMode::ValueOnly {
+                        if let Some(flag_match) = ::kdl_config::helpers::scan_flag_fast(
+                            node,
+                            #kdl_key,
+                            field_config.flag_style,
+                            custom_pos,
+                            custom_neg,
+                            #struct_name,
+                            #field_name,
+                        )? {
+                            if field_config.bool_mode == ::kdl_config::BoolMode::PresenceOnly && !flag_match.value {
+                                return Err(::kdl_config::KdlConfigError::incompatible_placement(
+                                    #struct_name,
+                                    #field_name,
+                                    "negative flags are not allowed in presence-only mode",
+                                ));
+                            }
+                            let v: #value_ty = ::kdl_config::convert_value_checked(
+                                &::kdl_config::KdlValue::Bool(flag_match.value),
+                                #struct_name,
+                                #field_name,
+                                #kdl_key,
+                                ::kdl_config::Placement::AttrFlag,
+                            )?;
+                            #candidates_ident.push(v, #source_ident::Flag(flag_match));
+                        }
+                    }
+                }
+                ::kdl_config::DefaultPlacement::Value => {
+                    for (child_index, #child_ident) in node.iter_children().enumerate() {
+                        if #child_ident.name_str() != #kdl_key {
+                            continue;
+                        }
+                        let __kdl_argc = ::kdl_config::helpers::arg_count(#child_ident);
+                        if field_config.bool_mode == ::kdl_config::BoolMode::PresenceOnly {
+                            if __kdl_argc == 0
+                                && #child_ident.iter_children().next().is_none()
+                                && !#child_ident.entries().iter().any(|e| e.name().is_some())
+                            {
+                                let v: #value_ty = ::kdl_config::convert_value_checked(
+                                    &::kdl_config::KdlValue::Bool(true),
+                                    #struct_name,
+                                    #field_name,
+                                    #kdl_key,
+                                    ::kdl_config::Placement::Value,
+                                )?;
+                                #candidates_ident.push(v, #source_ident::Child(child_index));
+                            } else {
+                                return Err(::kdl_config::KdlConfigError::incompatible_placement(
+                                    #struct_name,
+                                    #field_name,
+                                    "explicit values are not allowed in presence-only mode",
+                                ));
+                            }
+                        } else if __kdl_argc == 0 {
+                            if #is_bool
+                                && field_config.bool_mode != ::kdl_config::BoolMode::ValueOnly
+                                && #child_ident.iter_children().next().is_none()
+                                && !#child_ident.entries().iter().any(|e| e.name().is_some())
+                            {
+                                let v: #value_ty = ::kdl_config::convert_value_checked(
+                                    &::kdl_config::KdlValue::Bool(true),
+                                    #struct_name,
+                                    #field_name,
+                                    #kdl_key,
+                                    ::kdl_config::Placement::Value,
+                                )?;
+                                #candidates_ident.push(v, #source_ident::Child(child_index));
+                            } else {
+                                return Err(::kdl_config::KdlConfigError::missing_required(
+                                    #struct_name,
+                                    #field_name,
+                                    #kdl_key,
+                                    ::kdl_config::Placement::Value,
+                                ));
+                            }
+                        } else if __kdl_argc == 1 {
+                            let v = ::kdl_config::convert_value_checked::<#value_ty>(
+                                #child_ident.arg(0).unwrap(),
+                                #struct_name,
+                                #field_name,
+                                #kdl_key,
+                                ::kdl_config::Placement::Value,
+                            )?;
+                            #candidates_ident.push(v, #source_ident::Child(child_index));
+                        } else {
+                            return Err(::kdl_config::KdlConfigError::too_many(
+                                #struct_name,
+                                #field_name,
+                                #kdl_key,
+                                ::kdl_config::Placement::Value,
+                                __kdl_argc,
+                            ));
+                        }
+                    }
+                }
+                ::kdl_config::DefaultPlacement::Child => {}
+            }
+        } else {
+            if #allow_attr_keyed {
+                for (__kdl_entry_idx, #attr_value_ident) in ::kdl_config::helpers::iter_attr_entries(node, #kdl_key) {
+                    __kdl_attr_count += 1;
+                    if field_config.bool_mode == ::kdl_config::BoolMode::PresenceOnly {
+                        return Err(::kdl_config::KdlConfigError::incompatible_placement(
+                            #struct_name,
+                            #field_name,
+                            "explicit values are not allowed in presence-only mode",
+                        ));
+                    }
+                    let v = ::kdl_config::convert_value_checked::<#value_ty>(
+                        #attr_value_ident,
+                        #struct_name,
+                        #field_name,
+                        #kdl_key,
+                        ::kdl_config::Placement::AttrKeyed,
+                    )?;
+                    #candidates_ident.push(v, #source_ident::AttrKeyed(__kdl_entry_idx));
                 }
             }
             if let Some(idx) = pos_index {
@@ -1238,20 +3787,20 @@ fn generate_value_scalar_parser(
                         #kdl_key,
                         ::kdl_config::Placement::AttrPositional,
                     )?;
-                    #candidates_ident.push((v, #source_ident::Arg(idx)));
+                    #candidates_ident.push(v, #source_ident::Arg(idx));
                 }
             }
             if #is_bool && #allow_flags && field_config.bool_mode != ::kdl_config::BoolMode::ValueOnly {
-                if let Some((flag_val, flag_indices)) = ::kdl_config::helpers::scan_flag_with_style(
+                if let Some(flag_match) = ::kdl_config::helpers::scan_flag_fast(
                     node,
                     #kdl_key,
                     field_config.flag_style,
-                    custom_pos.clone(),
-                    custom_neg.clone(),
+                    custom_pos,
+                    custom_neg,
                     #struct_name,
                     #field_name,
                 )? {
-                    if field_config.bool_mode == ::kdl_config::BoolMode::PresenceOnly && flag_val == false {
+                    if field_config.bool_mode == ::kdl_config::BoolMode::PresenceOnly && !flag_match.value {
                         return Err(::kdl_config::KdlConfigError::incompatible_placement(
                             #struct_name,
                             #field_name,
@@ -1259,13 +3808,13 @@ fn generate_value_scalar_parser(
                         ));
                     }
                     let v: #value_ty = ::kdl_config::convert_value_checked(
-                        &::kdl_config::KdlValue::Bool(flag_val),
+                        &::kdl_config::KdlValue::Bool(flag_match.value),
                         #struct_name,
                         #field_name,
                         #kdl_key,
                         ::kdl_config::Placement::AttrFlag,
                     )?;
-                    #candidates_ident.push((v, #source_ident::Flag(flag_indices)));
+                    #candidates_ident.push(v, #source_ident::Flag(flag_match));
                 }
             }
 
@@ -1274,10 +3823,11 @@ fn generate_value_scalar_parser(
                     if #child_ident.name_str() != #kdl_key {
                         continue;
                     }
+                    let __kdl_argc = ::kdl_config::helpers::arg_count(#child_ident);
                     if field_config.bool_mode == ::kdl_config::BoolMode::PresenceOnly {
-                        if #child_ident.args().is_empty()
+                        if __kdl_argc == 0
                             && #child_ident.iter_children().next().is_none()
-                            && #child_ident.attrs().is_empty()
+                            && !#child_ident.entries().iter().any(|e| e.name().is_some())
                         {
                             let v: #value_ty = ::kdl_config::convert_value_checked(
                                 &::kdl_config::KdlValue::Bool(true),
@@ -1286,7 +3836,7 @@ fn generate_value_scalar_parser(
                                 #kdl_key,
                                 ::kdl_config::Placement::Value,
                             )?;
-                            #candidates_ident.push((v, #source_ident::Child(child_index)));
+                            #candidates_ident.push(v, #source_ident::Child(child_index));
                         } else {
                             return Err(::kdl_config::KdlConfigError::incompatible_placement(
                                 #struct_name,
@@ -1294,11 +3844,11 @@ fn generate_value_scalar_parser(
                                 "explicit values are not allowed in presence-only mode",
                             ));
                         }
-                    } else if #child_ident.args().is_empty() {
+                    } else if __kdl_argc == 0 {
                         if #is_bool
                             && field_config.bool_mode != ::kdl_config::BoolMode::ValueOnly
                             && #child_ident.iter_children().next().is_none()
-                            && #child_ident.attrs().is_empty()
+                            && !#child_ident.entries().iter().any(|e| e.name().is_some())
                         {
                             let v: #value_ty = ::kdl_config::convert_value_checked(
                                 &::kdl_config::KdlValue::Bool(true),
@@ -1307,7 +3857,7 @@ fn generate_value_scalar_parser(
                                 #kdl_key,
                                 ::kdl_config::Placement::Value,
                             )?;
-                            #candidates_ident.push((v, #source_ident::Child(child_index)));
+                            #candidates_ident.push(v, #source_ident::Child(child_index));
                         } else {
                             return Err(::kdl_config::KdlConfigError::missing_required(
                                 #struct_name,
@@ -1316,8 +3866,8 @@ fn generate_value_scalar_parser(
                                 ::kdl_config::Placement::Value,
                             ));
                         }
-                    } else if #child_ident.args().len() == 1 {
-                        let #child_arg_ident = &#child_ident.args()[0];
+                    } else if __kdl_argc == 1 {
+                        let #child_arg_ident = #child_ident.arg(0).unwrap();
                         let v = ::kdl_config::convert_value_checked::<#value_ty>(
                             #child_arg_ident,
                             #struct_name,
@@ -1325,14 +3875,14 @@ fn generate_value_scalar_parser(
                             #kdl_key,
                             ::kdl_config::Placement::Value,
                         )?;
-                        #candidates_ident.push((v, #source_ident::Child(child_index)));
+                        #candidates_ident.push(v, #source_ident::Child(child_index));
                     } else {
                         return Err(::kdl_config::KdlConfigError::too_many(
                             #struct_name,
                             #field_name,
                             #kdl_key,
                             ::kdl_config::Placement::Value,
-                            #child_ident.args().len(),
+                            __kdl_argc,
                         ));
                     }
                 }
@@ -1350,81 +3900,55 @@ fn generate_value_scalar_parser(
             #parent_claims
             #claims_shadow
             let field_config = ::kdl_config::resolve_field(&struct_config, #field_overrides);
-            let custom_pos = #custom_pos_expr;
-            let custom_neg = #custom_neg_expr;
+            let custom_pos: ::core::option::Option<&str> = #custom_pos_expr;
+            let custom_neg: ::core::option::Option<&str> = #custom_neg_expr;
             let pos_index = #pos_index_expr;
             let has_placement = #allow_attr_keyed || #allow_value || pos_index.is_some() || #allow_attr_positional_list || #allow_flags;
 
             enum #source_ident {
-                AttrKeyed,
+                AttrKeyed(usize),
                 Arg(usize),
-                Flag(Vec<usize>),
+                Flag(::kdl_config::helpers::FlagMatch),
                 Child(usize),
             }
 
-            let mut #candidates_ident: ::std::vec::Vec<(#value_ty, #source_ident)> = ::std::vec::Vec::new();
+            let mut __kdl_attr_count = 0usize;
+            let mut #candidates_ident: ::kdl_config::helpers::ScalarAccumulator<#value_ty, #source_ident> =
+                ::kdl_config::helpers::ScalarAccumulator::new(field_config.conflict);
 
             #scan_block
 
-            let selected = match field_config.conflict {
-                ::kdl_config::ConflictPolicy::Error => {
-                    if #candidates_ident.len() > 1 {
-                        return Err(::kdl_config::KdlConfigError::ambiguous(
-                            #struct_name,
-                            #field_name,
-                            #kdl_key,
-                            ::kdl_config::Placement::Unknown,
-                            "multiple candidates for scalar field",
-                        ));
-                    }
-                    #candidates_ident.pop()
-                }
-                ::kdl_config::ConflictPolicy::First => {
-                    if #candidates_ident.is_empty() {
-                        None
-                    } else {
-                        Some(#candidates_ident.remove(0))
-                    }
-                }
-                ::kdl_config::ConflictPolicy::Last => #candidates_ident.pop(),
-                ::kdl_config::ConflictPolicy::Append => {
-                    return Err(::kdl_config::KdlConfigError::incompatible_placement(
-                        #struct_name,
-                        #field_name,
-                        "append conflict policy is not supported for scalar fields",
-                    ));
-                }
-            };
+            let selected = #candidates_ident.finish(#struct_name, #field_name, #kdl_key)?;
 
             if let Some((val, source)) = selected {
                 // Capture the span offset of the source entry for per-field validation errors.
                 #field_offset_ident = match &source {
-                    #source_ident::AttrKeyed => {
-                        node.entries().iter()
-                            .find(|e| e.name().map(|n| n.value()) == Some(#kdl_key))
-                            .map(|e| e.span().offset())
+                    #source_ident::AttrKeyed(idx) => {
+                        node.entries().get(*idx).map(|e| e.span().offset())
                     }
                     #source_ident::Arg(idx) => {
                         node.entries().get(*idx).map(|e| e.span().offset())
                     }
-                    #source_ident::Flag(indices) => {
-                        indices.first().and_then(|idx| node.entries().get(*idx)).map(|e| e.span().offset())
+                    #source_ident::Flag(flag_match) => {
+                        node.entries().get(flag_match.first_arg_index).map(|e| e.span().offset())
                     }
                     #source_ident::Child(idx) => {
                         node.iter_children().nth(*idx).map(|c| c.span().offset())
                     }
                 };
                 match source {
-                    #source_ident::AttrKeyed => {
-                        claims.claim_attr(#kdl_key);
+                    #source_ident::AttrKeyed(idx) => {
+                        if __kdl_attr_count > 1 {
+                            claims.claim_attr_on(node, #kdl_key);
+                        } else {
+                            claims.claim_entry(idx);
+                        }
                     }
                     #source_ident::Arg(idx) => {
                         claims.claim_arg(idx);
                     }
-                    #source_ident::Flag(indices) => {
-                        for idx in indices {
-                            claims.claim_arg(idx);
-                        }
+                    #source_ident::Flag(flag_match) => {
+                        flag_match.claim_all(&mut claims);
                     }
                     #source_ident::Child(idx) => {
                         claims.claim_child(idx);
@@ -1461,7 +3985,6 @@ fn generate_value_vec_parser(
         Some(ft) => ft,
         None => field_elem_ty,
     };
-    let attr_values_ident = format_ident!("__kdl_attr_values_{}", field_ident);
     let attr_value_ident = format_ident!("__kdl_attr_value_{}", field_ident);
     let arg_value_ident = format_ident!("__kdl_arg_value_{}", field_ident);
     let child_ident = format_ident!("__kdl_child_{}", field_ident);
@@ -1517,12 +4040,10 @@ fn generate_value_vec_parser(
         if !has_placement {
             match field_config.default_placement {
                 ::kdl_config::DefaultPlacement::Exhaustive => {
-                    if let Some(#attr_values_ident) = node.attr_values(#kdl_key) {
-                        for #attr_value_ident in #attr_values_ident {
-                            let v = ::kdl_config::convert_value_checked::<Vec<#elem_ty>>(#attr_value_ident, #struct_name, #field_name, #kdl_key, ::kdl_config::Placement::AttrKeyed)?;
-                            ::kdl_config::helpers::resolve_vec(field_config.conflict, &mut #field_ident, v, #struct_name, #field_name, #kdl_key, ::kdl_config::Placement::AttrKeyed)?;
-                        }
-                        claims.claim_attr(#kdl_key);
+                    for (__kdl_entry_idx, #attr_value_ident) in ::kdl_config::helpers::iter_attr_entries(node, #kdl_key) {
+                        let v = ::kdl_config::convert_value_checked::<Vec<#elem_ty>>(#attr_value_ident, #struct_name, #field_name, #kdl_key, ::kdl_config::Placement::AttrKeyed)?;
+                        ::kdl_config::helpers::resolve_vec(field_config.conflict, &mut #field_ident, v, #struct_name, #field_name, #kdl_key, ::kdl_config::Placement::AttrKeyed)?;
+                        claims.claim_entry(__kdl_entry_idx);
                     }
                     if let Some(idx) = pos_index {
                         if let Some(#arg_value_ident) = node.arg(idx) {
@@ -1535,7 +4056,8 @@ fn generate_value_vec_parser(
                         if #child_ident.name_str() != #kdl_key {
                             continue;
                         }
-                        if #child_ident.args().is_empty() {
+                        let __kdl_argc = ::kdl_config::helpers::arg_count(#child_ident);
+                        if __kdl_argc == 0 {
                             return Err(::kdl_config::KdlConfigError::missing_required(
                                 #struct_name,
                                 #field_name,
@@ -1543,8 +4065,8 @@ fn generate_value_vec_parser(
                                 ::kdl_config::Placement::Value,
                             ));
                         }
-                        let mut #values_ident = Vec::with_capacity(#child_ident.args().len());
-                        for #child_arg_ident in #child_ident.args() {
+                        let mut #values_ident = Vec::with_capacity(__kdl_argc);
+                        for #child_arg_ident in ::kdl_config::helpers::iter_args(#child_ident) {
                             #values_ident.push(::kdl_config::convert_value_checked::<#elem_ty>(#child_arg_ident, #struct_name, #field_name, #kdl_key, ::kdl_config::Placement::Value)?);
                         }
                         ::kdl_config::helpers::resolve_vec(field_config.conflict, &mut #field_ident, #values_ident, #struct_name, #field_name, #kdl_key, ::kdl_config::Placement::Value)?;
@@ -1552,12 +4074,10 @@ fn generate_value_vec_parser(
                     }
                 }
                 ::kdl_config::DefaultPlacement::Attr => {
-                    if let Some(#attr_values_ident) = node.attr_values(#kdl_key) {
-                        for #attr_value_ident in #attr_values_ident {
-                            let v = ::kdl_config::convert_value_checked::<Vec<#elem_ty>>(#attr_value_ident, #struct_name, #field_name, #kdl_key, ::kdl_config::Placement::AttrKeyed)?;
-                            ::kdl_config::helpers::resolve_vec(field_config.conflict, &mut #field_ident, v, #struct_name, #field_name, #kdl_key, ::kdl_config::Placement::AttrKeyed)?;
-                        }
-                        claims.claim_attr(#kdl_key);
+                    for (__kdl_entry_idx, #attr_value_ident) in ::kdl_config::helpers::iter_attr_entries(node, #kdl_key) {
+                        let v = ::kdl_config::convert_value_checked::<Vec<#elem_ty>>(#attr_value_ident, #struct_name, #field_name, #kdl_key, ::kdl_config::Placement::AttrKeyed)?;
+                        ::kdl_config::helpers::resolve_vec(field_config.conflict, &mut #field_ident, v, #struct_name, #field_name, #kdl_key, ::kdl_config::Placement::AttrKeyed)?;
+                        claims.claim_entry(__kdl_entry_idx);
                     }
                 }
                 ::kdl_config::DefaultPlacement::Value => {
@@ -1565,7 +4085,8 @@ fn generate_value_vec_parser(
                         if #child_ident.name_str() != #kdl_key {
                             continue;
                         }
-                        if #child_ident.args().is_empty() {
+                        let __kdl_argc = ::kdl_config::helpers::arg_count(#child_ident);
+                        if __kdl_argc == 0 {
                             return Err(::kdl_config::KdlConfigError::missing_required(
                                 #struct_name,
                                 #field_name,
@@ -1573,8 +4094,8 @@ fn generate_value_vec_parser(
                                 ::kdl_config::Placement::Value,
                             ));
                         }
-                        let mut #values_ident = Vec::with_capacity(#child_ident.args().len());
-                        for #child_arg_ident in #child_ident.args() {
+                        let mut #values_ident = Vec::with_capacity(__kdl_argc);
+                        for #child_arg_ident in ::kdl_config::helpers::iter_args(#child_ident) {
                             #values_ident.push(::kdl_config::convert_value_checked::<#elem_ty>(#child_arg_ident, #struct_name, #field_name, #kdl_key, ::kdl_config::Placement::Value)?);
                         }
                         ::kdl_config::helpers::resolve_vec(field_config.conflict, &mut #field_ident, #values_ident, #struct_name, #field_name, #kdl_key, ::kdl_config::Placement::Value)?;
@@ -1591,7 +4112,7 @@ fn generate_value_vec_parser(
             }
         } else {
             if !#allow_attr_keyed {
-                if node.attr_values(#kdl_key).is_some() {
+                if ::kdl_config::helpers::has_attr(node, #kdl_key) {
                     return Err(::kdl_config::KdlConfigError::incompatible_placement(
                         #struct_name,
                         #field_name,
@@ -1611,12 +4132,10 @@ fn generate_value_vec_parser(
             }
 
             if #allow_attr_keyed {
-                if let Some(#attr_values_ident) = node.attr_values(#kdl_key) {
-                    for #attr_value_ident in #attr_values_ident {
-                        let v = ::kdl_config::convert_value_checked::<Vec<#elem_ty>>(#attr_value_ident, #struct_name, #field_name, #kdl_key, ::kdl_config::Placement::AttrKeyed)?;
-                        ::kdl_config::helpers::resolve_vec(field_config.conflict, &mut #field_ident, v, #struct_name, #field_name, #kdl_key, ::kdl_config::Placement::AttrKeyed)?;
-                    }
-                    claims.claim_attr(#kdl_key);
+                for (__kdl_entry_idx, #attr_value_ident) in ::kdl_config::helpers::iter_attr_entries(node, #kdl_key) {
+                    let v = ::kdl_config::convert_value_checked::<Vec<#elem_ty>>(#attr_value_ident, #struct_name, #field_name, #kdl_key, ::kdl_config::Placement::AttrKeyed)?;
+                    ::kdl_config::helpers::resolve_vec(field_config.conflict, &mut #field_ident, v, #struct_name, #field_name, #kdl_key, ::kdl_config::Placement::AttrKeyed)?;
+                    claims.claim_entry(__kdl_entry_idx);
                 }
             }
             if let Some(idx) = pos_index {
@@ -1627,13 +4146,14 @@ fn generate_value_vec_parser(
                 }
             }
             if #allow_attr_positional_list {
-                if !node.args().is_empty() {
-                    let mut #values_ident = Vec::with_capacity(node.args().len());
-                    for #arg_value_ident in node.args() {
+                let __kdl_argc = ::kdl_config::helpers::arg_count(node);
+                if __kdl_argc > 0 {
+                    let mut #values_ident = Vec::with_capacity(__kdl_argc);
+                    for #arg_value_ident in ::kdl_config::helpers::iter_args(node) {
                         #values_ident.push(::kdl_config::convert_value_checked::<#elem_ty>(#arg_value_ident, #struct_name, #field_name, #kdl_key, ::kdl_config::Placement::AttrPositional)?);
                     }
                     ::kdl_config::helpers::resolve_vec(field_config.conflict, &mut #field_ident, #values_ident, #struct_name, #field_name, #kdl_key, ::kdl_config::Placement::AttrPositional)?;
-                    for idx in 0..node.args().len() {
+                    for idx in 0..__kdl_argc {
                         claims.claim_arg(idx);
                     }
                 }
@@ -1643,7 +4163,8 @@ fn generate_value_vec_parser(
                     if #child_ident.name_str() != #kdl_key {
                         continue;
                     }
-                    if #child_ident.args().is_empty() {
+                    let __kdl_argc = ::kdl_config::helpers::arg_count(#child_ident);
+                    if __kdl_argc == 0 {
                         return Err(::kdl_config::KdlConfigError::missing_required(
                             #struct_name,
                             #field_name,
@@ -1651,8 +4172,8 @@ fn generate_value_vec_parser(
                             ::kdl_config::Placement::Value,
                         ));
                     }
-                    let mut #values_ident = Vec::with_capacity(#child_ident.args().len());
-                    for #child_arg_ident in #child_ident.args() {
+                    let mut #values_ident = Vec::with_capacity(__kdl_argc);
+                    for #child_arg_ident in ::kdl_config::helpers::iter_args(#child_ident) {
                         #values_ident.push(::kdl_config::convert_value_checked::<#elem_ty>(#child_arg_ident, #struct_name, #field_name, #kdl_key, ::kdl_config::Placement::Value)?);
                     }
                     ::kdl_config::helpers::resolve_vec(field_config.conflict, &mut #field_ident, #values_ident, #struct_name, #field_name, #kdl_key, ::kdl_config::Placement::Value)?;
@@ -1772,7 +4293,7 @@ fn generate_node_parser(
                 }
                 if let Some(values) = node.attr_values(#tag_attr) {
                     #parent_injected_ident = true;
-                    claims.claim_attr(#tag_attr);
+                    claims.claim_attr_on(node, #tag_attr);
                     if #effective_node_ident.attr_values(#tag_attr).is_some() {
                         return Err(::kdl_config::KdlConfigError {
                             struct_name: #struct_name.to_string(),
@@ -1803,7 +4324,7 @@ fn generate_node_parser(
             quote! {
                 if let Some(values) = node.attr_values(#attr) {
                     #parent_injected_ident = true;
-                    claims.claim_attr(#attr);
+                    claims.claim_attr_on(node, #attr);
                     if #effective_node_ident.attr_values(#attr).is_some() {
                         return Err(::kdl_config::KdlConfigError {
                             struct_name: #struct_name.to_string(),
@@ -1839,11 +4360,13 @@ fn generate_node_parser(
     };
     let explicit_child_loop = if field.placement.children_any {
         quote! {
+            let mut __kdl_siblings = ::kdl_config::helpers::SiblingIndexTracker::new();
             for (child_index, #child_ident) in node.iter_children().enumerate() {
+                let __kdl_same_name_index = __kdl_siblings.next_index(#child_ident.name_str());
                 if claims.is_child_claimed(child_index) {
                     continue;
                 }
-                let child_ctx = ctx.with_child_at(node, child_index);
+                let child_ctx = ctx.with_child(#child_ident.name_str(), __kdl_same_name_index);
                 #tagged_child_prep
                 #inject_prep
                 let parsed = <#value_ty as ::kdl_config::KdlDecode>::decode(#decode_target, &child_ctx)
@@ -1876,12 +4399,14 @@ fn generate_node_parser(
         if tagged_child {
             quote! {
                 let mut __kdl_seen_matching_child = false;
+                let mut __kdl_same_name_index = 0usize;
             for (child_index, #child_ident) in node.iter_children().enumerate() {
                 if #child_ident.name_str() != #kdl_key {
                     continue;
                 }
                 __kdl_seen_matching_child = true;
-                let child_ctx = ctx.with_child_at(node, child_index);
+                let child_ctx = ctx.with_child_static(#kdl_key, __kdl_same_name_index);
+                __kdl_same_name_index += 1;
                 #tagged_child_prep
                 #inject_prep
                 let v = <#value_ty as ::kdl_config::KdlDecode>::decode(#decode_target, &child_ctx)?;
@@ -1916,11 +4441,13 @@ fn generate_node_parser(
             }
         } else {
             quote! {
+                let mut __kdl_same_name_index = 0usize;
                 for (child_index, #child_ident) in node.iter_children().enumerate() {
                     if #child_ident.name_str() != #kdl_key {
                         continue;
                     }
-                    let child_ctx = ctx.with_child_at(node, child_index);
+                    let child_ctx = ctx.with_child_static(#kdl_key, __kdl_same_name_index);
+                    __kdl_same_name_index += 1;
                     #inject_prep
                     let v = <#value_ty as ::kdl_config::KdlDecode>::decode(#decode_target, &child_ctx)?;
                     claims.claim_child(child_index);
@@ -1964,8 +4491,10 @@ fn generate_node_parser(
         if !has_placement {
             match field_config.default_placement {
                 ::kdl_config::DefaultPlacement::Exhaustive | ::kdl_config::DefaultPlacement::Child => {
+                    let mut __kdl_siblings = ::kdl_config::helpers::SiblingIndexTracker::new();
                     for (child_index, #child_ident) in node.iter_children().enumerate() {
-                        let child_ctx = ctx.with_child_at(node, child_index);
+                        let __kdl_same_name_index = __kdl_siblings.next_index(#child_ident.name_str());
+                        let child_ctx = ctx.with_child(#child_ident.name_str(), __kdl_same_name_index);
                         let parsed = <#value_ty as ::kdl_config::KdlDecode>::decode(#child_ident, &child_ctx)
                             .map_err(|err| err.with_context(child_ctx.source, child_ctx.path.as_ref(), Some(#child_ident.span().offset())));
                         let v = match parsed {
@@ -2064,10 +4593,8 @@ fn generate_flatten_parser(
         let _field_config = ::kdl_config::resolve_field(&struct_config, #field_overrides);
         let parsed = ::kdl_config::helpers::parse_flatten::<#value_ty>(node, ctx);
         if struct_config.deny_unknown {
-            for key in node.attrs().keys() {
-                claims.claim_attr(key);
-            }
-            for (idx, _) in node.args().iter().enumerate() {
+            claims.claim_all_attrs_on(node);
+            for idx in 0..::kdl_config::helpers::arg_count(node) {
                 claims.claim_arg(idx);
             }
             for (idx, _child) in node.iter_children().enumerate() {
@@ -2160,6 +4687,68 @@ fn generate_node_vec_parser(
         quote! { val }
     };
 
+    let explicit_node_vec_loop = if children_any {
+        quote! {
+            let mut #values_ident = Vec::with_capacity(node.children().map_or(0, |c| c.nodes().len()));
+            let mut __kdl_siblings = ::kdl_config::helpers::SiblingIndexTracker::new();
+            for (child_index, #child_ident) in node.iter_children().enumerate() {
+                let __kdl_same_name_index = __kdl_siblings.next_index(#child_ident.name_str());
+                if claims.is_child_claimed(child_index) {
+                    continue;
+                }
+                let child_ctx = ctx.with_child(#child_ident.name_str(), __kdl_same_name_index);
+                #inject_prep
+                let parsed = <#elem_ty as ::kdl_config::KdlDecode>::decode(#decode_target, &child_ctx)
+                    .map_err(|err| err.with_context(
+                        child_ctx.source,
+                        child_ctx.path.as_ref(),
+                        Some(#child_ident.span().offset()),
+                    ));
+                let v = match parsed {
+                    Ok(v) => v,
+                    Err(err) => match err.kind {
+                        ::kdl_config::ErrorKind::NodeNameMismatch { .. }
+                        | ::kdl_config::ErrorKind::NoMatchingChoice { .. } => continue,
+                        _ => return Err(err),
+                    },
+                };
+                claims.claim_child(child_index);
+                #values_ident.push(v);
+            }
+            if !#values_ident.is_empty() {
+                #field_ident = Some(#values_ident);
+            }
+        }
+    } else {
+        quote! {
+            let mut #values_ident = Vec::with_capacity(node.children().map_or(0, |c| c.nodes().len()));
+            let mut __kdl_same_name_index = 0usize;
+            for (child_index, #child_ident) in node.iter_children().enumerate() {
+                if #child_ident.name_str() != #kdl_key {
+                    continue;
+                }
+                let __kdl_idx = __kdl_same_name_index;
+                __kdl_same_name_index += 1;
+                if claims.is_child_claimed(child_index) {
+                    continue;
+                }
+                let child_ctx = ctx.with_child_static(#kdl_key, __kdl_idx);
+                #inject_prep
+                let v = <#elem_ty as ::kdl_config::KdlDecode>::decode(#decode_target, &child_ctx)
+                    .map_err(|err| err.with_context(
+                        child_ctx.source,
+                        child_ctx.path.as_ref(),
+                        Some(#child_ident.span().offset()),
+                    ))?;
+                claims.claim_child(child_index);
+                #values_ident.push(v);
+            }
+            if !#values_ident.is_empty() {
+                #field_ident = Some(#values_ident);
+            }
+        }
+    };
+
     let parent_claims = path_parent_claims(field);
     let claims_shadow = path_claims_shadow(field);
     let scan_block = quote! {
@@ -2167,11 +4756,13 @@ fn generate_node_vec_parser(
             match field_config.default_placement {
                 ::kdl_config::DefaultPlacement::Exhaustive | ::kdl_config::DefaultPlacement::Child => {
                     let mut #values_ident: Vec<#elem_ty> = Vec::new();
+                    let mut __kdl_siblings = ::kdl_config::helpers::SiblingIndexTracker::new();
                     for (child_index, #child_ident) in node.iter_children().enumerate() {
+                        let __kdl_same_name_index = __kdl_siblings.next_index(#child_ident.name_str());
                         if claims.is_child_claimed(child_index) {
                             continue;
                         }
-                        let child_ctx = ctx.with_child_at(node, child_index);
+                        let child_ctx = ctx.with_child(#child_ident.name_str(), __kdl_same_name_index);
                         #inject_prep
                         let parsed = <#elem_ty as ::kdl_config::KdlDecode>::decode(#decode_target, &child_ctx)
                             .map_err(|err| err.with_context(child_ctx.source, child_ctx.path.as_ref(), Some(#child_ident.span().offset())));
@@ -2201,37 +4792,7 @@ fn generate_node_vec_parser(
                 }
             }
         } else {
-            let mut #values_ident = Vec::new();
-            for (child_index, #child_ident) in node.iter_children().enumerate() {
-                if claims.is_child_claimed(child_index) {
-                    continue;
-                }
-                if !#children_any && #child_ident.name_str() != #kdl_key {
-                    continue;
-                }
-                let child_ctx = ctx.with_child_at(node, child_index);
-                #inject_prep
-                let parsed = <#elem_ty as ::kdl_config::KdlDecode>::decode(#decode_target, &child_ctx)
-                    .map_err(|err| err.with_context(
-                        child_ctx.source,
-                        child_ctx.path.as_ref(),
-                        Some(#child_ident.span().offset()),
-                    ));
-                let v = match parsed {
-                    Ok(v) => v,
-                    Err(err) if #children_any => match err.kind {
-                        ::kdl_config::ErrorKind::NodeNameMismatch { .. }
-                        | ::kdl_config::ErrorKind::NoMatchingChoice { .. } => continue,
-                        _ => return Err(err),
-                    },
-                    Err(err) => return Err(err),
-                };
-                claims.claim_child(child_index);
-                #values_ident.push(v);
-            }
-            if !#values_ident.is_empty() {
-                #field_ident = Some(#values_ident);
-            }
+            #explicit_node_vec_loop
         }
     };
 
@@ -3225,9 +5786,11 @@ fn generate_collection_parser(
     let parent_claims = path_parent_claims(field);
     let claims_shadow = path_claims_shadow(field);
     let scan_block = quote! {
+        let mut __kdl_siblings = ::kdl_config::helpers::SiblingIndexTracker::new();
         for (child_index, #child_ident) in node.iter_children().enumerate() {
+            let __kdl_same_name_index = __kdl_siblings.next_index(#child_ident.name_str());
             #filter
-            let child_ctx = ctx.with_child_at(node, child_index);
+            let child_ctx = ctx.with_child(#child_ident.name_str(), __kdl_same_name_index);
             #key_extract
             #inject_attr
             let #value_ident = <#val_ty as ::kdl_config::KdlDecode>::decode(&#node_copy_ident, &child_ctx)
@@ -3289,6 +5852,15 @@ fn generate_missing_expr(
         generate_default_expr(default_spec, ty)
     } else if is_vec {
         let required = field.required;
+        let empty_expr = if field.is_arena_slice {
+            if field.is_arena_slice_mut {
+                quote! { &mut [][..] }
+            } else {
+                quote! { &[][..] }
+            }
+        } else {
+            quote! { ::std::vec::Vec::new() }
+        };
         quote! {
             if #required {
                 return Err(::kdl_config::KdlConfigError::missing_required(
@@ -3298,7 +5870,7 @@ fn generate_missing_expr(
                     #missing_placement,
                 ));
             }
-            ::std::vec::Vec::new()
+            #empty_expr
         }
     } else {
         quote! {
@@ -3362,7 +5934,31 @@ fn generate_literal_default_expr(lit: &DefaultLiteral, ty: &syn::Type) -> TokenS
             }
         }
         DefaultLiteral::String(s) => {
-            if is_string_type(ty) {
+            if is_borrowed_str_type(ty) {
+                if matches!(ty, syn::Type::Reference(_)) {
+                    quote! { #s }
+                } else {
+                    quote! { ::std::borrow::Cow::Borrowed(#s) }
+                }
+            } else if matches!(
+                ty,
+                syn::Type::Path(tp) if tp.path.segments.last().is_some_and(|seg| seg.ident == "ArenaIdent")
+            ) {
+                quote! {
+                    ::kdl_config::ArenaIdent::new(#s)
+                        .expect(concat!("invalid default value for ", stringify!(#ty)))
+                }
+            } else if matches!(
+                ty,
+                syn::Type::Path(tp) if tp.path.segments.last().is_some_and(|seg| seg.ident == "ArenaLenientIdent")
+            ) {
+                quote! { ::kdl_config::ArenaLenientIdent::new(#s) }
+            } else if matches!(
+                ty,
+                syn::Type::Path(tp) if tp.path.segments.last().is_some_and(|seg| seg.ident == "KdlStr")
+            ) {
+                quote! { ::kdl_config::KdlStr::from_str_slice(#s) }
+            } else if is_string_type(ty) {
                 quote! { ::std::string::String::from(#s) }
             } else {
                 quote! {

@@ -137,7 +137,7 @@ mod tests {
         let merged = merge_layers_with(&[a, b], LayerMerge::ByName);
         assert_eq!(merged.children().len(), 1);
         let config = merged.child("config").unwrap();
-        let values = config.attr_values("name").unwrap();
+        let values: Vec<_> = config.attr_values("name").cloned().collect();
         assert_eq!(values, [Value::String("two".into())]);
     }
 
@@ -176,7 +176,7 @@ mod tests {
 
         let merged = merge_layers_with(&[base, overlay], LayerMerge::ByName);
         let config = merged.child("config").unwrap();
-        let values = config.attr_values("name").unwrap();
+        let values: Vec<_> = config.attr_values("name").collect();
         assert_eq!(values.len(), 1);
         assert_eq!(values[0].as_str(), Some("overlay"));
     }

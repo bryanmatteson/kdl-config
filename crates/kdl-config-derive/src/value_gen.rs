@@ -192,7 +192,7 @@ fn generate_kdl_value_enum_impl(input: &DeriveInput, data: &DataEnum) -> syn::Re
     let render_arms: Vec<_> = variants
         .iter()
         .map(|(ident, name)| {
-            quote! { #enum_name::#ident => ::kdl_config::Value::String(#name.to_string()), }
+            quote! { #enum_name::#ident => ::kdl_config::Value::String(::kdl_config::KdlStr::from(#name)), }
         })
         .collect();
 
@@ -204,10 +204,14 @@ fn generate_kdl_value_enum_impl(input: &DeriveInput, data: &DataEnum) -> syn::Re
 
             fn from_value(value: &::kdl_config::KdlValue) -> ::core::option::Option<Self> {
                 match value {
-                    ::kdl_config::KdlValue::String(s) => match s.as_str() {
-                        #(#parse_arms)*
-                        _ => None,
-                    },
+                    ::kdl_config::KdlValue::String(s) => Self::from_fast_str(s.as_str()),
+                    _ => None,
+                }
+            }
+
+            fn from_fast_str(s: &str) -> ::core::option::Option<Self> {
+                match s {
+                    #(#parse_arms)*
                     _ => None,
                 }
             }
@@ -252,6 +256,10 @@ fn generate_kdl_value_struct_impl(
 
             fn from_value(value: &::kdl_config::KdlValue) -> ::core::option::Option<Self> {
                 <#inner_type as ::kdl_config::FromKdlValue>::from_value(value).map(Self)
+            }
+
+            fn from_fast_str(s: &str) -> ::core::option::Option<Self> {
+                <#inner_type as ::kdl_config::FromKdlValue>::from_fast_str(s).map(Self)
             }
         }
 

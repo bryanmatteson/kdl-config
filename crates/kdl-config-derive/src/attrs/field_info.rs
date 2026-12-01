@@ -26,6 +26,10 @@ pub struct FieldInfo {
     pub is_optional: bool,
     pub is_vec: bool,
     pub is_option_vec: bool,
+    pub is_arena_slice: bool,
+    pub is_arena_slice_mut: bool,
+    pub is_arena_rest_attrs: bool,
+    pub is_arena_rest_children: bool,
     pub is_hashmap: bool,
     pub is_btreemap: bool,
     pub is_bool: bool,
@@ -240,6 +244,10 @@ impl FieldInfo {
             is_optional,
             is_vec,
             is_option_vec,
+            is_arena_slice: false,
+            is_arena_slice_mut: false,
+            is_arena_rest_attrs: false,
+            is_arena_rest_children: false,
             is_hashmap,
             is_btreemap,
             is_bool,
@@ -293,9 +301,20 @@ impl FieldInfo {
             ));
         }
         let is_optional = is_option_type(&ty);
-        let is_vec = is_vec_type(&ty);
-        let is_option_vec =
-            is_optional && extract_inner_type(&ty).map(is_vec_type).unwrap_or(false);
+        let is_arena_rest_attrs = attrs.rest_attrs && is_arena_rest_attrs_type(&ty);
+        let is_arena_rest_children = attrs.rest_children && is_arena_rest_children_type(&ty);
+        let slice_info = if is_arena_rest_attrs || is_arena_rest_children {
+            None
+        } else if is_optional {
+            extract_inner_type(&ty).and_then(extract_slice_inner)
+        } else {
+            extract_slice_inner(&ty)
+        };
+        let is_arena_slice = slice_info.is_some();
+        let is_arena_slice_mut = slice_info.is_some_and(|(_, is_mut)| is_mut);
+        let is_vec = is_vec_type(&ty) || (!is_optional && is_arena_slice);
+        let is_option_vec = is_optional
+            && (extract_inner_type(&ty).map(is_vec_type).unwrap_or(false) || is_arena_slice);
         let is_hashmap = is_hashmap_type(&ty);
         let is_btreemap = is_btreemap_type(&ty);
         let is_bool = is_bool_type(&ty)
@@ -368,6 +387,10 @@ impl FieldInfo {
             is_optional,
             is_vec,
             is_option_vec,
+            is_arena_slice,
+            is_arena_slice_mut,
+            is_arena_rest_attrs,
+            is_arena_rest_children,
             is_hashmap,
             is_btreemap,
             is_bool,

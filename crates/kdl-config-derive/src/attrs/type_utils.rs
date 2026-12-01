@@ -13,15 +13,59 @@ pub fn is_named_type(ty: &Type, name: &str) -> bool {
     )
 }
 
+/// Check if a type is `&'a str` or `Cow<'a, str>`.
+pub fn is_borrowed_str_type(ty: &Type) -> bool {
+    match ty {
+        Type::Reference(r) => r.mutability.is_none() && is_named_type(&r.elem, "str"),
+        Type::Path(TypePath { path, .. }) => path
+            .segments
+            .last()
+            .is_some_and(|s| s.ident == "Cow"),
+        _ => false,
+    }
+}
+
+/// Extract inner element type and mutability from `&'a [T]` or `&'a mut [T]`.
+pub fn extract_slice_inner(ty: &Type) -> Option<(&Type, bool)> {
+    if let Type::Reference(r) = ty
+        && let Type::Slice(slice) = r.elem.as_ref()
+    {
+        return Some((slice.elem.as_ref(), r.mutability.is_some()));
+    }
+    None
+}
+
+/// Check if a type is `&'a [T]` or `&'a mut [T]`.
+pub fn is_slice_type(ty: &Type) -> bool {
+    extract_slice_inner(ty).is_some()
+}
+
+/// Check for the arena residual keyed-attribute slice shape:
+/// `&'a [(&'a str, ArenaValue<'a>)]` or `&'a mut [(&'a str, ArenaValue<'a>)]`.
+pub fn is_arena_rest_attrs_type(ty: &Type) -> bool {
+    extract_slice_inner(ty).is_some_and(|(inner, _)| {
+        extract_tuple_types(inner)
+            .is_some_and(|(key, value)| is_borrowed_str_type(key) && is_named_type(value, "ArenaValue"))
+    })
+}
+
 /// Check for the exact residual keyed-attribute field shape.
 pub fn is_rest_attrs_type(ty: &Type) -> bool {
     extract_btreemap_types(ty)
         .is_some_and(|(key, value)| is_named_type(key, "String") && is_named_type(value, "Value"))
+        || is_arena_rest_attrs_type(ty)
+}
+
+/// Check for the arena residual child-node slice shape:
+/// `&'a [ArenaNode<'a>]` or `&'a mut [ArenaNode<'a>]`.
+pub fn is_arena_rest_children_type(ty: &Type) -> bool {
+    extract_slice_inner(ty).is_some_and(|(inner, _)| is_named_type(inner, "ArenaNode"))
 }
 
 /// Check for the exact residual child-node field shape.
 pub fn is_rest_children_type(ty: &Type) -> bool {
-    is_vec_type(ty) && extract_inner_type(ty).is_some_and(|inner| is_named_type(inner, "KdlNode"))
+    (is_vec_type(ty) && extract_inner_type(ty).is_some_and(|inner| is_named_type(inner, "KdlNode")))
+        || is_arena_rest_children_type(ty)
 }
 
 /// Check if a type is `Option<T>`.
@@ -98,20 +142,21 @@ pub fn is_string_type(ty: &Type) -> bool {
 
 /// Check for a field shape supported by `#[kdl(identifier)]`.
 pub fn is_identifier_field_type(ty: &Type) -> bool {
-    if is_named_type(ty, "String") {
+    let is_str_like = |t: &Type| is_named_type(t, "String") || is_borrowed_str_type(t);
+    if is_str_like(ty) {
         return true;
     }
 
-    if is_vec_type(ty) {
-        return extract_inner_type(ty).is_some_and(|inner| is_named_type(inner, "String"));
+    if is_vec_type(ty) || is_slice_type(ty) {
+        return extract_inner_type(ty).is_some_and(is_str_like);
     }
 
     if is_option_type(ty)
         && let Some(inner) = extract_inner_type(ty)
     {
-        return is_named_type(inner, "String")
-            || (is_vec_type(inner)
-                && extract_inner_type(inner).is_some_and(|item| is_named_type(item, "String")));
+        return is_str_like(inner)
+            || ((is_vec_type(inner) || is_slice_type(inner))
+                && extract_inner_type(inner).is_some_and(is_str_like));
     }
 
     false
@@ -123,7 +168,12 @@ pub fn is_identifier_type(ty: &Type) -> bool {
         Type::Path(TypePath { path, .. }) => path
             .segments
             .last()
-            .map(|s| s.ident == "Identifier" || s.ident == "LenientIdentifier")
+            .map(|s| {
+                matches!(
+                    s.ident.to_string().as_str(),
+                    "Identifier" | "LenientIdentifier" | "ArenaIdent" | "ArenaLenientIdent"
+                )
+            })
             .unwrap_or(false),
         _ => false,
     }
@@ -142,7 +192,15 @@ pub fn is_builtin_scalar_newtype(ty: &Type) -> bool {
             .map(|s| {
                 matches!(
                     s.ident.to_string().as_str(),
-                    "Identifier" | "LenientIdentifier" | "Duration" | "Weight" | "PositiveCount"
+                    "Identifier"
+                        | "LenientIdentifier"
+                        | "ArenaIdent"
+                        | "ArenaLenientIdent"
+                        | "ArenaValue"
+                        | "KdlStr"
+                        | "Duration"
+                        | "Weight"
+                        | "PositiveCount"
                 )
             })
             .unwrap_or(false),
@@ -221,6 +279,7 @@ pub fn is_modifier_type(ty: &Type) -> bool {
 pub fn is_value_type(ty: &Type) -> bool {
     if is_bool_type(ty)
         || is_string_type(ty)
+        || is_borrowed_str_type(ty)
         || is_numeric_type(ty)
         || is_builtin_scalar_newtype(ty)
     {
@@ -236,8 +295,11 @@ pub fn is_value_type(ty: &Type) -> bool {
     false
 }
 
-/// Extract the inner type from `Option<T>` or `Vec<T>`.
+/// Extract the inner type from `Option<T>`, `Vec<T>`, `&'a [T]`, or `&'a mut [T]`.
 pub fn extract_inner_type(ty: &Type) -> Option<&Type> {
+    if let Some((inner, _)) = extract_slice_inner(ty) {
+        return Some(inner);
+    }
     if let Type::Path(TypePath { path, .. }) = ty
         && let Some(segment) = path.segments.last()
         && let syn::PathArguments::AngleBracketed(args) = &segment.arguments

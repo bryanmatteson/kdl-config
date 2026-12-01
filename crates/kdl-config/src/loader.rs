@@ -423,12 +423,12 @@ struct ProvenanceNode {
 impl ProvenanceNode {
     fn from_node(node: &Node, layer_index: usize) -> Self {
         let mut attr_layers = HashMap::new();
-        for key in node.attrs().keys() {
-            attr_layers.insert(key.clone(), layer_index);
+        for (key, _) in node.attrs() {
+            attr_layers.insert(key.to_string(), layer_index);
         }
 
         Self {
-            name: node.name.clone(),
+            name: node.name.to_string(),
             node_layer: layer_index,
             arg_layers: vec![layer_index; node.args().len()],
             attr_layers,
@@ -452,8 +452,8 @@ impl ProvenanceNode {
             self.arg_layers = vec![layer_index; other.args().len()];
         }
 
-        for key in other.attrs().keys() {
-            self.attr_layers.insert(key.clone(), layer_index);
+        for (key, _) in other.attrs() {
+            self.attr_layers.insert(key.to_string(), layer_index);
         }
 
         for child in other.children() {
@@ -701,8 +701,8 @@ mod tests {
         let loader = KdlLoader::new().add_layer(a).add_layer(b);
         let merged = loader.load_merged().unwrap();
         let config = merged.child("config").unwrap();
-        let values = config.attr_values("name").unwrap();
-        assert_eq!(values, [crate::Value::String("two".to_string())]);
+        let values: Vec<_> = config.attr_values("name").cloned().collect();
+        assert_eq!(values, [crate::Value::String("two".into())]);
     }
 
     #[test]

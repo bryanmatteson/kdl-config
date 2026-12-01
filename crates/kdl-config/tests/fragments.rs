@@ -57,8 +57,8 @@ source "app" {
 
     let root = parse_config(doc).expect("parse");
     let source = root.child("source").expect("source node");
-    assert_eq!(source.arg(0), Some(&Value::String("app".to_string())));
-    assert_eq!(source.arg(1), Some(&Value::String("local".to_string())));
+    assert_eq!(source.arg(0), Some(&Value::String("app".into())));
+    assert_eq!(source.arg(1), Some(&Value::String("local".into())));
     assert!(source.children_named("chunking").next().is_some());
 }
 
@@ -77,12 +77,12 @@ from "code" source "app" {
     let root = parse_config(doc).expect("parse");
     assert_eq!(root.children().len(), 1);
     let source = root.child("source").expect("materialized source");
-    assert_eq!(source.arg(0), Some(&Value::String("app".to_string())));
-    assert_eq!(source.arg(1), Some(&Value::String("local".to_string())));
+    assert_eq!(source.arg(0), Some(&Value::String("app".into())));
+    assert_eq!(source.arg(1), Some(&Value::String("local".into())));
     assert!(
         source
             .children_named("include")
-            .any(|node| node.arg(0) == Some(&Value::String("app/**".to_string())))
+            .any(|node| node.arg(0) == Some(&Value::String("app/**".into())))
     );
 }
 
@@ -108,11 +108,11 @@ embed "vectors" {
 
     let root = parse_config(doc).expect("parse");
     let source = root.child("source").expect("source node");
-    assert_eq!(source.arg(1), Some(&Value::String("local".to_string())));
+    assert_eq!(source.arg(1), Some(&Value::String("local".into())));
     assert!(source.children_named("include").next().is_some());
 
     let embed = root.child("embed").expect("embed node");
-    assert_eq!(embed.arg(1), Some(&Value::String("onnx".to_string())));
+    assert_eq!(embed.arg(1), Some(&Value::String("onnx".into())));
     assert!(embed.children_named("model").next().is_some());
 }
 
@@ -339,9 +339,9 @@ source "app" local "." {
         .and_then(|node| node.arg(0))
         .cloned();
 
-    assert_eq!(mode, Some(Value::String("semantic".to_string())));
+    assert_eq!(mode, Some(Value::String("semantic".into())));
     assert_eq!(limit, Some(Value::Int(5)));
-    assert_eq!(query, Some(Value::String("latest".to_string())));
+    assert_eq!(query, Some(Value::String("latest".into())));
 }
 
 #[derive(Debug, PartialEq, KdlNode)]

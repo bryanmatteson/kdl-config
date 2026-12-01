@@ -3,7 +3,7 @@ use crate::config::ParseConfig;
 use crate::node_ext::KdlNodeExt;
 use crate::node_path::NodePath;
 use crate::types::NodeLocation;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -45,7 +45,7 @@ impl LineIndex {
 #[derive(Debug)]
 pub struct Source {
     pub text: String,
-    index: LineIndex,
+    index: OnceCell<LineIndex>,
     path: Option<PathBuf>,
     virtual_locations: RefCell<HashMap<usize, NodeLocation>>,
     next_virtual_offset: Cell<usize>,
@@ -61,11 +61,10 @@ impl Source {
     }
 
     fn with_optional_path(text: String, path: Option<PathBuf>) -> Self {
-        let index = LineIndex::new(&text);
         let next_virtual_offset = Cell::new(text.len().saturating_add(1));
         Self {
             text,
-            index,
+            index: OnceCell::new(),
             path,
             virtual_locations: RefCell::new(HashMap::new()),
             next_virtual_offset,
@@ -76,7 +75,8 @@ impl Source {
         if let Some(location) = self.virtual_locations.borrow().get(&offset) {
             return location.clone();
         }
-        let mut location = self.index.location(offset);
+        let index = self.index.get_or_init(|| LineIndex::new(&self.text));
+        let mut location = index.location(offset);
         location.source = self.path.clone();
         location
     }
@@ -138,6 +138,21 @@ impl<'a> DecodeContext<'a> {
     pub fn with_child(&self, name: impl Into<String>, index: usize) -> Self {
         let path = match &self.path {
             Some(path) => Some(path.child(name, index)),
+            None => Some(NodePath::root(name, index)),
+        };
+        Self {
+            config: self.config,
+            source: self.source,
+            path,
+            root: self.root,
+            root_path: self.root_path.clone(),
+            allow_any_name: self.allow_any_name,
+        }
+    }
+
+    pub fn with_child_static(&self, name: &'static str, index: usize) -> Self {
+        let path = match &self.path {
+            Some(path) => Some(path.child_static(name, index)),
             None => Some(NodePath::root(name, index)),
         };
         Self {

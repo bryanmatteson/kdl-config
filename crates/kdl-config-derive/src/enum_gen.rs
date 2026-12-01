@@ -10,7 +10,9 @@ use crate::attrs::{
     is_option_type, parse_struct_attrs, serde_rename_from_attrs,
 };
 use crate::parse_gen::{generate_field_parser, generate_skip_marks, generate_struct_overrides};
-use crate::render_gen::{FieldAccessor, render_body_with_accessor};
+use crate::render_gen::{
+    FieldAccessor, render_body_with_accessor, render_node_body_with_accessor,
+};
 use crate::update_gen;
 
 #[derive(Debug)]
@@ -262,6 +264,11 @@ pub fn generate_enum_impl(input: &DeriveInput, data: &DataEnum) -> syn::Result<T
         .map(|variant| generate_render_arm(variant, &struct_attrs, &discr_select))
         .collect();
 
+    let render_node_arms: Vec<TokenStream> = variants
+        .iter()
+        .map(|variant| generate_render_node_arm(variant, &struct_attrs, &discr_select))
+        .collect();
+
     let update_arms: Vec<TokenStream> = variants
         .iter()
         .map(|variant| {
@@ -285,6 +292,18 @@ pub fn generate_enum_impl(input: &DeriveInput, data: &DataEnum) -> syn::Result<T
         }
     } else {
         render_match
+    };
+    let render_node_match = quote! {
+        match self {
+            #(#render_node_arms)*
+        }
+    };
+    let render_node_match = if struct_attrs.bare_identifiers {
+        quote! {
+            ::kdl_config::with_bare_identifiers(|| { #render_node_match })
+        }
+    } else {
+        render_node_match
     };
     let update_match = quote! {
         match self {
@@ -360,7 +379,7 @@ pub fn generate_enum_impl(input: &DeriveInput, data: &DataEnum) -> syn::Result<T
             }
 
             fn render_node(&self, name: &str) -> ::kdl_config::Node {
-                ::kdl_config::render_child_node(self, name)
+                #render_node_match
             }
         }
 
@@ -633,6 +652,127 @@ fn generate_render_arm(
     }
 }
 
+fn generate_render_node_arm(
+    variant: &VariantInfo,
+    struct_attrs: &StructAttrs,
+    discr_select: &SelectSpec,
+) -> TokenStream {
+    let variant_ident = &variant.ident;
+    let discr_apply = generate_discriminator_node_apply(discr_select, &variant.tag);
+
+    match &variant.kind {
+        VariantKind::Unit => {
+            quote! {
+                Self::#variant_ident => {
+                    let mut node = ::kdl_config::Node::named(name);
+                    #discr_apply
+                    node
+                }
+            }
+        }
+        VariantKind::Newtype(_) => {
+            quote! {
+                Self::#variant_ident(inner) => {
+                    let mut node = ::kdl_config::KdlRender::render_node(inner, name);
+                    #discr_apply
+                    node
+                }
+            }
+        }
+        VariantKind::Tuple(types) => {
+            let mut bindings = Vec::new();
+            let mut positional = Vec::new();
+
+            for (idx, ty) in types.iter().enumerate() {
+                let binding = format_ident!("v{}", idx);
+                bindings.push(binding.clone());
+
+                if is_option_type(ty) {
+                    positional.push(quote! {
+                        let value = match #binding {
+                            Some(val) => ::kdl_config::Value::from(val.clone()),
+                            None => ::kdl_config::Value::Null,
+                        };
+                        node.add_arg(value);
+                    });
+                } else {
+                    positional.push(quote! {
+                        node.add_arg(::kdl_config::Value::from(#binding.clone()));
+                    });
+                }
+            }
+
+            quote! {
+                Self::#variant_ident(#(#bindings),*) => {
+                    let mut node = ::kdl_config::Node::named(name);
+                    #(#positional)*
+                    #discr_apply
+                    node
+                }
+            }
+        }
+        VariantKind::Struct { fields, .. } => {
+            let bindings: Vec<&Ident> = fields.iter().map(|f| &f.ident).collect();
+            let render_node_body = render_node_body_with_accessor(
+                struct_attrs,
+                fields,
+                quote! { name.to_string() },
+                None,
+                FieldAccessor::binding,
+            );
+
+            quote! {
+                &Self::#variant_ident { #(ref #bindings),* } => {
+                    let mut node = { #render_node_body };
+                    #discr_apply
+                    node
+                }
+            }
+        }
+    }
+}
+
+fn generate_discriminator_node_apply(select: &SelectSpec, tag: &VariantTag) -> TokenStream {
+    let value_expr = tag_value_expr(tag);
+    let repr_expr = match tag {
+        VariantTag::String(s) => quote! { Some(::kdl_config::render_key(#s)) },
+        VariantTag::Literal(_) => quote! { None },
+    };
+    let name_expr = tag_display_expr(tag);
+
+    match &select.selector {
+        SelectorAst::Arg(idx) => {
+            let idx = *idx as usize;
+            quote! {
+                node.insert_arg_with_repr(#idx, #value_expr, #repr_expr);
+            }
+        }
+        SelectorAst::Attr(attr_name) => {
+            quote! {
+                node.set_attr_with_repr(#attr_name, #value_expr, #repr_expr);
+            }
+        }
+        SelectorAst::Name => {
+            quote! {
+                node.name = #name_expr;
+                node.name_repr = None;
+            }
+        }
+        SelectorAst::Func(_) => quote! {},
+        SelectorAst::Any(selectors) => {
+            if let Some(selector) = selectors.first() {
+                let select = SelectSpec {
+                    selector: selector.clone(),
+                    opts: select.opts.clone(),
+                };
+                generate_discriminator_node_apply(&select, tag)
+            } else {
+                quote! {}
+            }
+        }
+    }
+}
+
 fn generate_discriminator_render(
     select: &SelectSpec,
     rendered_expr: TokenStream,
@@ -740,6 +880,7 @@ fn generate_update_arm(
                     update_gen::generate_field_update(
                         field,
                         enum_name,
+                        None,
                         struct_attrs,
                         FieldAccessor::binding,
                         &[],
@@ -1063,7 +1204,7 @@ fn tag_kdl_value_expr(tag: &VariantTag) -> TokenStream {
 
 fn tag_value_expr(tag: &VariantTag) -> TokenStream {
     match tag {
-        VariantTag::String(s) => quote! { ::kdl_config::Value::String(#s.to_string()) },
+        VariantTag::String(s) => quote! { ::kdl_config::Value::String(::kdl_config::KdlStr::from(#s)) },
         VariantTag::Literal(LiteralTag::Int(n)) => quote! { ::kdl_config::Value::Int(#n) },
         VariantTag::Literal(LiteralTag::Float(f)) => {
             quote! { ::kdl_config::Value::Float(#f) }

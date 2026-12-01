@@ -5,6 +5,13 @@ use std::path::PathBuf;
 pub trait FromKdlValue: Sized {
     const TYPE_NAME: &'static str;
     fn from_value(value: &KdlValue) -> Option<Self>;
+
+    /// Zero-copy string conversion used by the fast arena decoder.
+    #[doc(hidden)]
+    #[inline]
+    fn from_fast_str(s: &str) -> Option<Self> {
+        Self::from_value(&KdlValue::String(s.to_owned()))
+    }
 }
 
 fn kdl_value_type_name(value: &KdlValue) -> &'static str {
@@ -75,6 +82,22 @@ impl<'a> ConvertContext<'a> {
     }
 }
 
+impl FromKdlValue for crate::KdlStr {
+    const TYPE_NAME: &'static str = "string";
+
+    fn from_value(value: &KdlValue) -> Option<Self> {
+        match value {
+            KdlValue::String(s) => Some(crate::KdlStr::from_str_slice(s)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn from_fast_str(s: &str) -> Option<Self> {
+        Some(crate::KdlStr::from_str_slice(s))
+    }
+}
+
 impl FromKdlValue for String {
     const TYPE_NAME: &'static str = "string";
 
@@ -83,6 +106,11 @@ impl FromKdlValue for String {
             KdlValue::String(s) => Some(s.clone()),
             _ => None,
         }
+    }
+
+    #[inline]
+    fn from_fast_str(s: &str) -> Option<Self> {
+        Some(s.to_owned())
     }
 }
 
@@ -94,6 +122,11 @@ impl FromKdlValue for PathBuf {
             KdlValue::String(s) => Some(PathBuf::from(s)),
             _ => None,
         }
+    }
+
+    #[inline]
+    fn from_fast_str(s: &str) -> Option<Self> {
+        Some(PathBuf::from(s))
     }
 }
 
@@ -263,6 +296,11 @@ impl<T: FromKdlValue> FromKdlValue for Vec<T> {
     fn from_value(value: &KdlValue) -> Option<Self> {
         Some(vec![T::from_value(value)?])
     }
+
+    #[inline]
+    fn from_fast_str(s: &str) -> Option<Self> {
+        Some(vec![T::from_fast_str(s)?])
+    }
 }
 
 impl<T: FromKdlValue> FromKdlValue for Option<T> {
@@ -273,6 +311,11 @@ impl<T: FromKdlValue> FromKdlValue for Option<T> {
             KdlValue::Null => Some(None),
             _ => T::from_value(value).map(Some),
         }
+    }
+
+    #[inline]
+    fn from_fast_str(s: &str) -> Option<Self> {
+        T::from_fast_str(s).map(Some)
     }
 }
 
@@ -302,9 +345,10 @@ pub fn convert_value_checked<T: FromKdlValue>(
     kdl_key: &str,
     placement: Placement,
 ) -> Result<T, KdlConfigError> {
-    if let KdlValue::Integer(n) = value
-        && T::from_value(value).is_none()
-    {
+    if let Some(converted) = T::from_value(value) {
+        return Ok(converted);
+    }
+    if let KdlValue::Integer(n) = value {
         return Err(KdlConfigError::out_of_range(
             struct_name,
             field_name,
@@ -314,8 +358,210 @@ pub fn convert_value_checked<T: FromKdlValue>(
             T::TYPE_NAME,
         ));
     }
+    Err(KdlConfigError::type_mismatch(
+        struct_name,
+        field_name,
+        kdl_key,
+        placement,
+        T::TYPE_NAME,
+        kdl_value_type_name(value),
+    ))
+}
 
-    convert_value(value, struct_name, field_name, kdl_key, placement)
+#[doc(hidden)]
+#[inline]
+pub fn convert_fast_value_checked<T: FromKdlValue>(
+    value: &crate::fast_dom::FastValue<'_>,
+    struct_name: &str,
+    field_name: &str,
+    kdl_key: &str,
+    placement: Placement,
+) -> Result<T, KdlConfigError> {
+    let parsed = match value {
+        crate::fast_dom::FastValue::String(s) => T::from_fast_str(s.as_ref()),
+        crate::fast_dom::FastValue::Int(n) => T::from_value(&KdlValue::Integer(*n)),
+        crate::fast_dom::FastValue::Float(f) => T::from_value(&KdlValue::Float(*f)),
+        crate::fast_dom::FastValue::Bool(b) => T::from_value(&KdlValue::Bool(*b)),
+        crate::fast_dom::FastValue::Null => T::from_value(&KdlValue::Null),
+    };
+    if let Some(converted) = parsed {
+        return Ok(converted);
+    }
+    if let crate::fast_dom::FastValue::Int(n) = value {
+        return Err(KdlConfigError::out_of_range(
+            struct_name,
+            field_name,
+            kdl_key,
+            placement,
+            n.to_string(),
+            T::TYPE_NAME,
+        ));
+    }
+    Err(KdlConfigError::type_mismatch(
+        struct_name,
+        field_name,
+        kdl_key,
+        placement,
+        T::TYPE_NAME,
+        value.type_name(),
+    ))
+}
+
+/// Arena-aware scalar value decoder supporting zero-copy borrowed types (`&'a str`,
+/// `Cow<'a, str>`, [`crate::ArenaIdent`], [`crate::ArenaLenientIdent`], [`crate::ArenaValue`])
+/// as well as all owned [`FromKdlValue`] types.
+pub trait FromKdlValueIn<'a>: Sized {
+    const TYPE_NAME: &'static str;
+
+    fn from_fast_value_in(
+        value: &crate::fast_dom::FastValue<'a>,
+        arena: &'a crate::KdlArena,
+    ) -> Option<Self>;
+}
+
+impl<'a, T: FromKdlValue> FromKdlValueIn<'a> for T {
+    const TYPE_NAME: &'static str = T::TYPE_NAME;
+
+    #[inline]
+    fn from_fast_value_in(
+        value: &crate::fast_dom::FastValue<'a>,
+        _arena: &'a crate::KdlArena,
+    ) -> Option<Self> {
+        match value {
+            crate::fast_dom::FastValue::String(s) => T::from_fast_str(s.as_ref()),
+            crate::fast_dom::FastValue::Int(n) => T::from_value(&KdlValue::Integer(*n)),
+            crate::fast_dom::FastValue::Float(f) => T::from_value(&KdlValue::Float(*f)),
+            crate::fast_dom::FastValue::Bool(b) => T::from_value(&KdlValue::Bool(*b)),
+            crate::fast_dom::FastValue::Null => T::from_value(&KdlValue::Null),
+        }
+    }
+}
+
+impl<'a> FromKdlValueIn<'a> for &'a str {
+    const TYPE_NAME: &'static str = "string";
+
+    #[inline]
+    fn from_fast_value_in(
+        value: &crate::fast_dom::FastValue<'a>,
+        arena: &'a crate::KdlArena,
+    ) -> Option<Self> {
+        match value {
+            crate::fast_dom::FastValue::String(std::borrow::Cow::Borrowed(s)) => Some(*s),
+            crate::fast_dom::FastValue::String(std::borrow::Cow::Owned(s)) => {
+                Some(arena.alloc_str(s))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl<'a> FromKdlValueIn<'a> for std::borrow::Cow<'a, str> {
+    const TYPE_NAME: &'static str = "string";
+
+    #[inline]
+    fn from_fast_value_in(
+        value: &crate::fast_dom::FastValue<'a>,
+        arena: &'a crate::KdlArena,
+    ) -> Option<Self> {
+        match value {
+            crate::fast_dom::FastValue::String(std::borrow::Cow::Borrowed(s)) => {
+                Some(std::borrow::Cow::Borrowed(*s))
+            }
+            crate::fast_dom::FastValue::String(std::borrow::Cow::Owned(s)) => {
+                Some(std::borrow::Cow::Borrowed(arena.alloc_str(s)))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl<'a> FromKdlValueIn<'a> for crate::ArenaIdent<'a> {
+    const TYPE_NAME: &'static str = "identifier";
+
+    #[inline]
+    fn from_fast_value_in(
+        value: &crate::fast_dom::FastValue<'a>,
+        arena: &'a crate::KdlArena,
+    ) -> Option<Self> {
+        match value {
+            crate::fast_dom::FastValue::String(std::borrow::Cow::Borrowed(s)) => {
+                crate::ArenaIdent::from_valid_str(s)
+            }
+            crate::fast_dom::FastValue::String(std::borrow::Cow::Owned(s)) => {
+                if crate::newtypes::is_valid_bare_identifier(s) {
+                    crate::ArenaIdent::from_valid_str(arena.alloc_str(s))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+impl<'a> FromKdlValueIn<'a> for crate::ArenaLenientIdent<'a> {
+    const TYPE_NAME: &'static str = "identifier";
+
+    #[inline]
+    fn from_fast_value_in(
+        value: &crate::fast_dom::FastValue<'a>,
+        arena: &'a crate::KdlArena,
+    ) -> Option<Self> {
+        match value {
+            crate::fast_dom::FastValue::String(std::borrow::Cow::Borrowed(s)) => {
+                Some(crate::ArenaLenientIdent::new(s))
+            }
+            crate::fast_dom::FastValue::String(std::borrow::Cow::Owned(s)) => {
+                Some(crate::ArenaLenientIdent::new(arena.alloc_str(s)))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl<'a> FromKdlValueIn<'a> for crate::ArenaValue<'a> {
+    const TYPE_NAME: &'static str = "value";
+
+    #[inline]
+    fn from_fast_value_in(
+        value: &crate::fast_dom::FastValue<'a>,
+        arena: &'a crate::KdlArena,
+    ) -> Option<Self> {
+        Some(crate::ArenaValue::from_fast_in(value, arena))
+    }
+}
+
+#[doc(hidden)]
+#[inline]
+pub fn convert_fast_value_in_checked<'a, T: FromKdlValueIn<'a>>(
+    value: &crate::fast_dom::FastValue<'a>,
+    arena: &'a crate::KdlArena,
+    struct_name: &str,
+    field_name: &str,
+    kdl_key: &str,
+    placement: Placement,
+) -> Result<T, KdlConfigError> {
+    if let Some(converted) = T::from_fast_value_in(value, arena) {
+        return Ok(converted);
+    }
+    if let crate::fast_dom::FastValue::Int(n) = value {
+        return Err(KdlConfigError::out_of_range(
+            struct_name,
+            field_name,
+            kdl_key,
+            placement,
+            n.to_string(),
+            T::TYPE_NAME,
+        ));
+    }
+    Err(KdlConfigError::type_mismatch(
+        struct_name,
+        field_name,
+        kdl_key,
+        placement,
+        T::TYPE_NAME,
+        value.type_name(),
+    ))
 }
 
 pub fn convert_value_ctx<T: FromKdlValue>(

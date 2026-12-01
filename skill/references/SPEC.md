@@ -8,10 +8,10 @@
 
 | Derive | Input | Traits generated |
 |---|---|---|
-| `KdlNode` | struct, tagged enum | `KdlDecode`, `KdlRender`, `KdlUpdate`, `KdlSchema` |
+| `KdlNode` | struct, tagged enum | Owned: `KdlDecode`, `KdlRender`, `KdlUpdate`, `KdlSchema`. Borrowed (`<'a>` named struct): `KdlDecodeIn<'a>`, `KdlRender`, `KdlUpdate`. |
 | `KdlValue` | unit enum, newtype struct | `FromKdlValue`, `KdlSchema` |
-| `KdlChoice` | enum (variant = node name) | `KdlDecode`, `KdlRender`, `KdlUpdate`, `KdlSchema` |
-| `Kdl` | struct, enum, or schema-only union | Defaults to Node. Select Value or Choice with `#[kdl(value)]` / `#[kdl(choice)]`; unions require `#[kdl(schema)]`. |
+| `KdlChoice` | enum (variant = node name) | Owned: `KdlDecode`, `KdlRender`, `KdlUpdate`, `KdlSchema`. Borrowed (`<'a>`): `KdlDecodeIn<'a>`, `KdlRender`, `KdlUpdate`. |
+| `Kdl` | struct, enum, or schema-only union | Defaults to Node. Select Value or Choice with `#[kdl(value)]` / `#[kdl(choice)]`; unions require `#[kdl(schema)]`. Supports `<'a>` arena structs and choices. |
 | `KdlSchema` | any | `KdlSchema` only |
 | `KdlMerge` | struct | `DeepMerge` |
 | `KdlPartial` | struct | Auto-generates a recursive `*Partial` mirror, or implements an explicit mirror with `#[kdl(partial_for = "T")]` |
@@ -92,8 +92,8 @@ domain identifiers from one-word prose.
 
 | Attribute | Rust type | Behavior |
 |---|---|---|
-| `rest_attrs` | `BTreeMap<String, Value>` | Captures keyed attributes not claimed by modeled fields. Repeated keys become `Value::Array`. |
-| `rest_children` | `Vec<KdlNode>` | Captures child nodes not claimed by modeled fields, in source order. |
+| `rest_attrs` | `BTreeMap<String, Value>` (owned) or `&'a [(&'a str, ArenaValue<'a>)]` / `&'a mut [...]` (arena) | Captures keyed attributes not claimed by modeled fields. Repeated keys become `Value::Array` / `ArenaValue::Array`. |
+| `rest_children` | `Vec<KdlNode>` (owned) or `&'a [ArenaNode<'a>]` / `&'a mut [...]` (arena) | Captures child nodes not claimed by modeled fields, in source order. |
 
 `#[kdl(attr, positional = "rest", identifier)]` on `Vec<String>` is the
 corresponding open string-positional surface. It is a modeled placement rather
@@ -520,14 +520,15 @@ Modifiers prefix the node name: `+node`, `-node`, `!node`.
 
 | Rust type | KDL value type |
 |---|---|
-| `String` | string |
+| `String`, `KdlStr`, `&'a str`, `Cow<'a, str>` | string |
 | `i8`–`i128`, `u8`–`u64`, `isize`, `usize` | integer |
 | `f32`, `f64` | float |
 | `bool` | boolean |
 | `PathBuf` | string |
-| `Identifier` | bare identifier |
-| `LenientIdentifier` | bare identifier when legal, otherwise string |
-| `Vec<T>` | repeated values/nodes |
+| `Identifier`, `ArenaIdent<'a>` | bare identifier |
+| `LenientIdentifier`, `ArenaLenientIdent<'a>` | bare identifier when legal, otherwise string |
+| `ArenaValue<'a>` | any KDL scalar/array value (arena) |
+| `Vec<T>`, `&'a [T]`, `&'a mut [T]` | repeated values/nodes |
 | `Option<T>` | present or absent |
 | `HashMap<K, V>` | registry/children_map nodes |
 
@@ -536,6 +537,17 @@ Modifiers prefix the node name: `+node`, `-node`, `!node`.
 For `KdlChoice`, the variant owns the node name. A newtype variant payload may
 declare its own `#[kdl(node = "...")]` for direct use; that constraint is
 ignored while the payload is decoded through the choice.
+
+---
+
+## 15.1 Arena-Backed Borrowed Structs (`KdlDecodeIn<'a>`)
+
+A named struct or `KdlChoice` enum with a lifetime `'a` derives `KdlDecodeIn<'a>`, `KdlRender` (including `render_node_in`), and `KdlUpdate` (including streaming `patch_stream`), and skips `KdlSchema`.
+
+- **Entry points**: `parse_str_in`, `parse_str_in_with_config`, `parse_file_in`, `parse_file_in_with_config`, `parse_str_roundtrip_in`, `parse_str_roundtrip_in_with_config`.
+- **Borrowing semantics**: Unescaped string values borrow directly from `&'a str`; escaped strings, child slices (`&'a [T]` / `&'a mut [T]`), residual attr slices, and `ArenaNode<'a>` trees are bump-allocated in `KdlArena`. `KdlArena::reset(&mut self)` drops any owned `Drop` fields and retains the largest slab for 0-allocation reuse.
+- **Supported field features**: scalar attrs, keyed attrs, positional args (`positional = N`), bool flags, value children, `child`, `children`, `children_any`, `modifier`, `rest_attrs`, `rest_children`, `default`, `bare_identifiers`, `identifier`, `sort`, `deny_unknown`, `fragments`, `post_decode`, `skip_serialize_*`.
+- **Owned-only features** (compile-time error on `<'a>` structs): `flatten`, `registry`, `children_map`, `select`, `path`, `tag_attr`, `hoist_attrs`, `positional = "rest"`, field aliases, `from`/`try_from`, `#[kdl(validate(...))]`, and `KdlSchema`/`KdlMerge`/`KdlPartial`.
 
 ---
 
